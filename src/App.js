@@ -6028,6 +6028,656 @@ function DsCustomerPicker({ customers, selectedKey, onPick, onNew }) {
   );
 }
 
+// ── Sale Invoice (mandi-style) format for Direct Sale ──
+// Same `directSales` collection as the normal bill (so totals, udhaar and
+// payments all work the same), marked with format: 'invoice'.
+const SI_DEFAULT_CHARGES = ['Advance', 'Mandi Fee', 'Commission', 'Net / Pipe / Thermocol', 'Labour Charges'];
+const SI_RATE_UNITS = {
+  qtl: { label: 'Quintal (100 kg)', short: 'Qtl', per: 100 },
+  kg: { label: 'Kg', short: 'Kg', per: 1 },
+};
+const isSaleInvoice = (b) => b?.format === 'invoice';
+const siNum = (n) => dsRound(n).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+// Mandi bills drop the paise (43,251.6 → 43,251), so the auto amount does too.
+const siAutoAmount = (r, rateUnit) => Math.floor(((Number(r.weight) || 0) * (Number(r.rate) || 0)) / (SI_RATE_UNITS[rateUnit]?.per || 100) + 1e-6);
+const siRowAmount = (r, rateUnit) => (r.manual ? dsRound(r.amount) : siAutoAmount(r, rateUnit));
+const siNewRow = () => ({ id: dsNewId('R'), name: '', lot: '', weight: '', rate: '', amount: '', manual: false });
+const siNextSeq = (allDirectSales) => (allDirectSales || []).filter(isSaleInvoice).reduce((m, b) => Math.max(m, Number(b.seq) || 0), 0) + 1;
+const siInvoiceNo = (seq) => `SI-${String(seq).padStart(4, '0')}`;
+
+// Saved customers plus anyone on a past bill, de-duplicated by mobile (else name).
+function dsCustomerOptions(directSales, savedCustomers) {
+  const map = {};
+  [...directSales].sort((a, b) => String(a.date).localeCompare(String(b.date))).forEach((b) => {
+    if (!b.customer?.name) return;
+    map[dsCustomerKey(b.customer)] = { name: b.customer.name, phone: b.customer.phone || '', address: b.customer.address || '' };
+  });
+  (savedCustomers || []).forEach((c) => {
+    if (!c?.name) return;
+    map[dsCustomerKey(c)] = { name: c.name, phone: c.phone || '', address: c.address || '' };
+  });
+  return Object.values(map).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+}
+
+// This customer's unpaid bills (oldest first), leaving out the bill being edited.
+function siOpenBills(directSales, customer, excludeId) {
+  if (!customer?.name) return [];
+  const key = dsCustomerKey(customer);
+  return directSales
+    .filter((b) => b.id !== excludeId && dsCustomerKey(b.customer) === key && dsDue(b) > 0)
+    .sort((a, b) => String(a.date).localeCompare(String(b.date)) || (Number(a.seq) || 0) - (Number(b.seq) || 0));
+}
+
+async function downloadSaleInvoicePdf(bill, company) {
+  const jsPDF = await loadJsPdf();
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageW = doc.internal.pageSize.getWidth();
+  const pageH = doc.internal.pageSize.getHeight();
+  const GREEN = [27, 46, 29];
+  const LEAF_RGB = [47, 93, 52];
+  const TINT = [234, 243, 222];
+  const SOFT = [248, 246, 239];
+  const RULE = [47, 93, 52];
+  const GREY = [105, 105, 95];
+  const RED = [192, 57, 43];
+  const companyName = String(company?.name || COMPANY_NAME).toUpperCase();
+  const unit = SI_RATE_UNITS[bill.rateUnit] || SI_RATE_UNITS.qtl;
+
+  const goods = dsRound(bill.goodsTotal ?? bill.subtotal);
+  const charges = (bill.charges || []).filter((c) => String(c.label || '').trim() || Number(c.amount));
+  const net = dsRound(bill.total);
+  const prev = dsRound(bill.prevBalance);
+  const grand = dsRound(prev + net);
+  const received = dsRound(bill.receivedNow);
+  const balance = dsRound(grand - received);
+
+  const F = 8;
+  const X = F + 4;
+  const W = pageW - X * 2;
+  const drawFrame = () => {
+    doc.setDrawColor(...GREEN);
+    doc.setLineWidth(0.9);
+    doc.rect(F, F, pageW - F * 2, pageH - F * 2);
+    doc.setLineWidth(0.25);
+    doc.rect(F + 1.6, F + 1.6, pageW - (F + 1.6) * 2, pageH - (F + 1.6) * 2);
+  };
+  const box = (x, y, w, h, fill) => {
+    doc.setDrawColor(...RULE);
+    doc.setLineWidth(0.35);
+    if (fill) { doc.setFillColor(...fill); doc.rect(x, y, w, h, 'FD'); } else doc.rect(x, y, w, h);
+  };
+  const label = (text, x, y) => {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.5);
+    doc.setTextColor(...LEAF_RGB);
+    doc.text(text, x, y);
+  };
+  drawFrame();
+
+  // ── Header: logo | company | title ──
+  let y = X;
+  const headH = 32;
+  box(X, y, W, headH);
+  const logo = 26;
+  try { doc.addImage(LOGO_DATA_URI, 'PNG', X + 3, y + 3, logo, logo); } catch (e) { /* print without logo */ }
+  const titleW = 52;
+  doc.setDrawColor(...RULE);
+  doc.line(X + logo + 6, y + 3, X + logo + 6, y + headH - 3);
+  doc.line(X + W - titleW, y, X + W - titleW, y + headH);
+  const cx = X + logo + 10;
+  const cw = W - titleW - logo - 14;
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(...GREEN);
+  doc.setFontSize(companyName.length > 26 ? 14 : 16);
+  doc.text(doc.splitTextToSize(companyName, cw).slice(0, 2), cx, y + 10);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.setTextColor(...GREY);
+  let ay = y + (companyName.length > 26 ? 19 : 16.5);
+  if (company?.address) { doc.splitTextToSize(String(company.address), cw).slice(0, 2).forEach((l) => { doc.text(l, cx, ay); ay += 4; }); }
+  if (company?.fssai) { doc.text(`FSSAI Lic. No: ${company.fssai}`, cx, ay); ay += 4; }
+  doc.setFont('helvetica', 'italic');
+  doc.setTextColor(...LEAF_RGB);
+  doc.text('Fresh Fruits & Vegetables  |  Wholesale & Commission', cx, Math.min(ay + 1, y + headH - 3));
+  doc.setFillColor(...GREEN);
+  doc.rect(X + W - titleW, y, titleW, 13, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(13);
+  doc.setTextColor(255, 255, 255);
+  doc.text('SALE INVOICE', X + W - titleW / 2, y + 8.5, { align: 'center' });
+  doc.setTextColor(...GREEN);
+  doc.setFontSize(8);
+  doc.setFont('helvetica', 'normal');
+  doc.text('Original for Buyer', X + W - titleW / 2, y + 18, { align: 'center' });
+  const stColor = balance > 0.005 ? RED : LEAF_RGB;
+  doc.setDrawColor(...stColor);
+  doc.setLineWidth(0.5);
+  doc.roundedRect(X + W - titleW / 2 - 15, y + 21.5, 30, 7, 1.5, 1.5);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9);
+  doc.setTextColor(...stColor);
+  doc.text(balance > 0.005 ? 'BALANCE DUE' : 'PAID', X + W - titleW / 2, y + 26.3, { align: 'center' });
+  y += headH + 4;
+
+  // ── Billed to | Invoice details | Transport ──
+  const infoH = 30;
+  const c3 = W / 3;
+  box(X, y, W, infoH);
+  doc.setFillColor(...TINT);
+  doc.rect(X, y, W, 6, 'F');
+  doc.setDrawColor(...RULE);
+  doc.rect(X, y, W, 6);
+  doc.line(X + c3, y, X + c3, y + infoH);
+  doc.line(X + 2 * c3, y, X + 2 * c3, y + infoH);
+  label('BILLED TO', X + 3, y + 4.2);
+  label('INVOICE DETAILS', X + c3 + 3, y + 4.2);
+  label('TRANSPORT', X + 2 * c3 + 3, y + 4.2);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.setTextColor(...GREEN);
+  doc.text(doc.splitTextToSize(String(bill.customer?.name || '-'), c3 - 6)[0], X + 3, y + 12.5);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.setTextColor(40, 40, 36);
+  let by = y + 18;
+  if (bill.customer?.phone) { doc.text(`Mobile: ${bill.customer.phone}`, X + 3, by); by += 4.5; }
+  if (bill.customer?.address) doc.text(doc.splitTextToSize(String(bill.customer.address), c3 - 6).slice(0, 2), X + 3, by);
+  const kv = (rows, x0) => rows.forEach(([k, v], i) => {
+    const ry = y + 12.5 + i * 6;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.setTextColor(...GREY);
+    doc.text(k, x0 + 3, ry);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(...GREEN);
+    doc.text(':', x0 + 25, ry);
+    doc.text(String(v || '-'), x0 + 28, ry, { maxWidth: c3 - 30 });
+  });
+  kv([['Invoice No.', bill.billNo], ['Date', dsDate(bill.date)], ['Rate per', unit.label]], X + c3);
+  kv([['Vehicle No.', bill.vehicleNo], ['Driver Mob.', bill.driverMobile]], X + 2 * c3);
+  y += infoH + 4;
+
+  // ── Items ──
+  const rows = bill.rows || [];
+  const body = rows.map((r, i) => [i + 1, r.name, r.lot === '' || r.lot == null ? '' : siNum(r.lot), siNum(r.weight), siNum(r.rate), siNum(r.amount)]);
+  while (body.length < 7) body.push(['', '', '', '', '', '']);
+  const totLot = rows.reduce((s, r) => s + (Number(r.lot) || 0), 0);
+  const totWt = rows.reduce((s, r) => s + (Number(r.weight) || 0), 0);
+  doc.autoTable({
+    head: [['S.No', 'Item Description', 'Lot', 'Weight (Kg)', `Rate (Rs./${unit.short})`, 'Amount (Rs.)']],
+    body,
+    foot: [['', 'TOTAL', siNum(totLot), siNum(totWt), '', siNum(goods)]],
+    startY: y,
+    margin: { left: X, right: X, top: X + 6, bottom: 26 },
+    theme: 'grid',
+    showFoot: 'lastPage',
+    styles: { font: 'helvetica', fontSize: 9.5, cellPadding: 2.2, textColor: [30, 30, 28], lineColor: RULE, lineWidth: 0.25, valign: 'middle', minCellHeight: 7.5 },
+    headStyles: { fillColor: GREEN, textColor: 255, fontStyle: 'bold', halign: 'center' },
+    footStyles: { fillColor: TINT, textColor: GREEN, fontStyle: 'bold', lineColor: RULE, lineWidth: 0.25 },
+    bodyStyles: { fillColor: [255, 255, 255] },
+    alternateRowStyles: { fillColor: SOFT },
+    columnStyles: {
+      0: { halign: 'center', cellWidth: 13 },
+      1: { halign: 'left', fontStyle: 'bold' },
+      2: { halign: 'center', cellWidth: 18 },
+      3: { halign: 'right', cellWidth: 28 },
+      4: { halign: 'right', cellWidth: 28 },
+      5: { halign: 'right', cellWidth: 32 },
+    },
+    didParseCell: (d) => {
+      if (d.section === 'foot') d.cell.styles.halign = d.column.index === 2 ? 'center' : 'right';
+    },
+    didDrawPage: () => drawFrame(),
+  });
+  y = doc.lastAutoTable.finalY + 4;
+
+  // ── Account summary | Additional charges ──
+  const rowH = 7.6;
+  const half = (W - 4) / 2;
+  const rightRows = [['Goods Amount', siNum(goods), 'bold'], ...charges.map((c) => [`+ ${String(c.label || 'Charge').trim()}`, Number(c.amount) ? siNum(c.amount) : '-'])];
+  const leftRows = [
+    [`Previous Balance${bill.prevBalanceDate ? ` (${dsDate(bill.prevBalanceDate)})` : ''}`, siNum(prev)],
+    ['This Invoice (Net)', siNum(net)],
+    ['Total Amount', siNum(grand), 'bold'],
+    [`Amount Received${received > 0 && bill.receivedDate ? ` (${dsDate(bill.receivedDate)})` : ''}`, siNum(received)],
+    ['TOTAL BALANCE DUE', `Rs. ${siNum(balance)}`, 'due'],
+  ];
+  const leftTableH = 6 + leftRows.length * rowH;
+  const rightH = 6 + rightRows.length * rowH + rowH + 1;
+  const wordsH = Math.max(15, rightH - leftTableH);
+  const sectionH = Math.max(leftTableH + wordsH, rightH);
+  const signH = 26;
+  if (y + sectionH + 15 + signH + 12 > pageH - X) { doc.addPage(); drawFrame(); y = X + 2; }
+  const drawTable = (x, title, list) => {
+    box(x, y, half, 6 + list.length * rowH);
+    doc.setFillColor(...TINT);
+    doc.rect(x, y, half, 6, 'F');
+    doc.setDrawColor(...RULE);
+    doc.rect(x, y, half, 6);
+    label(title, x + 3, y + 4.2);
+    list.forEach(([k, v, style], i) => {
+      const ry = y + 6 + i * rowH;
+      if (style === 'due') { doc.setFillColor(251, 236, 232); doc.rect(x, ry, half, rowH, 'F'); }
+      doc.setDrawColor(...RULE);
+      doc.setLineWidth(0.25);
+      if (i > 0) doc.line(x, ry, x + half, ry);
+      doc.line(x + half * 0.62, ry, x + half * 0.62, ry + rowH);
+      const bold = style === 'due' || style === 'bold';
+      doc.setFont('helvetica', bold ? 'bold' : 'normal');
+      doc.setFontSize(k.length > 30 ? 8.5 : 9.5);
+      doc.setTextColor(...(style === 'due' ? RED : GREEN));
+      doc.text(doc.splitTextToSize(k, half * 0.62 - 4)[0], x + 3, ry + 5.1);
+      doc.setFontSize(9.5);
+      doc.text(v, x + half - 3, ry + 5.1, { align: 'right' });
+    });
+  };
+  drawTable(X, 'ACCOUNT SUMMARY', leftRows);
+  drawTable(X + half + 4, 'ADDITIONAL CHARGES', rightRows);
+  // amount due in words, under the summary
+  const wy = y + leftTableH;
+  box(X, wy, half, wordsH, SOFT);
+  label('AMOUNT DUE IN WORDS', X + 3, wy + 5);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9);
+  doc.setTextColor(...GREEN);
+  doc.text(doc.splitTextToSize(`Rupees ${dsAmountInWords(Math.max(0, balance)).replace(' Rupees', '')}`, half - 6).slice(0, 3), X + 3, wy + 10);
+  // net total strip, under the charges
+  const ny = y + 6 + rightRows.length * rowH;
+  doc.setFillColor(...GREEN);
+  doc.rect(X + half + 4, ny, half, rowH + 1, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.setTextColor(255, 255, 255);
+  doc.text('NET INVOICE TOTAL', X + half + 7, ny + 5.6);
+  doc.text(`Rs. ${siNum(net)}`, X + W - 3, ny + 5.6, { align: 'right' });
+  y += sectionH + 5;
+
+  // ── Declaration / note ──
+  const noteLines = bill.note ? doc.splitTextToSize(`Note: ${bill.note}`, W - 6).slice(0, 2) : [];
+  const declH = 11 + noteLines.length * 4;
+  box(X, y, W, declH, SOFT);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.setTextColor(...GREY);
+  doc.text('E. & O.E.  Please check this invoice and report any difference on the same day.', X + 3, y + 4.8);
+  doc.text('This is a computer generated invoice.', X + 3, y + 8.8);
+  if (noteLines.length) { doc.setTextColor(...GREEN); doc.text(noteLines, X + 3, y + 12.8); }
+  y += declH + 4;
+
+  // ── Signatures ──
+  const sy = Math.max(y, pageH - X - signH - 10);
+  box(X, sy, W / 2, signH);
+  box(X + W / 2, sy, W / 2, signH);
+  label("BUYER'S SIGNATURE", X + 3, sy + 5);
+  doc.setDrawColor(150, 150, 140);
+  doc.line(X + 8, sy + signH - 7, X + W / 2 - 8, sy + signH - 7);
+  doc.line(X + W / 2 + 8, sy + signH - 7, X + W - 8, sy + signH - 7);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9);
+  doc.setTextColor(...GREEN);
+  doc.text(`For ${companyName}`, X + W - 3, sy + 5.5, { align: 'right', maxWidth: W / 2 - 6 });
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.setTextColor(...GREY);
+  doc.text('Authorised Signatory', X + W * 0.75, sy + signH - 2.5, { align: 'center' });
+  doc.setFillColor(...GREEN);
+  doc.rect(X, sy + signH + 2, W, 7, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(255, 255, 255);
+  doc.text('Thank you for your business!', pageW / 2, sy + signH + 6.8, { align: 'center' });
+
+  doc.save(`${bill.billNo}_${String(bill.customer?.name || 'customer').replace(/[^A-Za-z0-9]+/g, '_')}.pdf`);
+}
+
+// New / edit form for a Sale Invoice. Every field can be changed, including
+// the invoice number, the auto-calculated amounts and the charge names.
+function DsInvoiceForm({ items, directSales, allDirectSales, savedCustomers = [], editBill, onSave, onCancel, saving }) {
+  const narrow = useDsNarrow();
+  const editing = !!editBill;
+  const [invoiceNo, setInvoiceNo] = useState(() => (editing ? editBill.billNo : siInvoiceNo(siNextSeq(allDirectSales))));
+  const [date, setDate] = useState(() => (editing ? editBill.date : dsToday()));
+  const [customer, setCustomer] = useState(() => (editing ? { name: editBill.customer?.name || '', phone: editBill.customer?.phone || '', address: editBill.customer?.address || '' } : { name: '', phone: '', address: '' }));
+  const [vehicleNo, setVehicleNo] = useState(() => (editing ? editBill.vehicleNo || '' : ''));
+  const [driverMobile, setDriverMobile] = useState(() => (editing ? editBill.driverMobile || '' : ''));
+  const [rateUnit, setRateUnit] = useState(() => (editing ? editBill.rateUnit || 'qtl' : 'qtl'));
+  const [rows, setRows] = useState(() => (editing && (editBill.rows || []).length
+    ? editBill.rows.map((r) => ({ id: r.id || dsNewId('R'), name: r.name || '', lot: r.lot === '' || r.lot == null ? '' : String(r.lot), weight: String(r.weight ?? ''), rate: String(r.rate ?? ''), amount: String(r.amount ?? ''), manual: !!r.manual }))
+    : [siNewRow()]));
+  const [charges, setCharges] = useState(() => (editing
+    ? (editBill.charges || []).map((c) => ({ id: c.id || dsNewId('C'), label: c.label || '', amount: Number(c.amount) ? String(c.amount) : '' }))
+    : SI_DEFAULT_CHARGES.map((label) => ({ id: dsNewId('C'), label, amount: '' }))));
+  const [prevBalance, setPrevBalance] = useState(() => (editing ? String(editBill.prevBalance ?? '') : ''));
+  const [prevTouched, setPrevTouched] = useState(editing);
+  const [prevDate, setPrevDate] = useState(() => (editing ? editBill.prevBalanceDate || '' : ''));
+  const [prevDateTouched, setPrevDateTouched] = useState(editing);
+  const [received, setReceived] = useState('');
+  const [payMode, setPayMode] = useState('cash');
+  const [receivedDate, setReceivedDate] = useState(dsToday());
+  const [note, setNote] = useState(() => (editing ? editBill.note || '' : ''));
+  const [error, setError] = useState('');
+  const [pickedKey, setPickedKey] = useState(() => (editing && editBill.customer?.name ? dsCustomerKey(editBill.customer) : ''));
+
+  const customers = useMemo(() => dsCustomerOptions(directSales, savedCustomers), [directSales, savedCustomers]);
+  const itemNames = useMemo(() => items.map((it) => it.name).filter(Boolean).sort((a, b) => a.localeCompare(b)), [items]);
+  const openBills = useMemo(() => siOpenBills(directSales, customer, editing ? editBill.id : null), [directSales, customer, editing, editBill]);
+  const autoPrev = dsRound(openBills.reduce((s, b) => s + dsDue(b), 0));
+  const autoPrevDate = openBills.length ? openBills[openBills.length - 1].date : '';
+
+  const unit = SI_RATE_UNITS[rateUnit] || SI_RATE_UNITS.qtl;
+  const setRow = (id, patch) => setRows((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+  const setCharge = (id, patch) => setCharges((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+  const goods = dsRound(rows.reduce((s, r) => s + siRowAmount(r, rateUnit), 0));
+  const chargesTotal = dsRound(charges.reduce((s, c) => s + (Number(c.amount) || 0), 0));
+  const net = dsRound(goods + chargesTotal);
+  const prev = prevTouched ? dsRound(prevBalance) : autoPrev;
+  const grand = dsRound(prev + net);
+  const receivedNum = editing ? dsRound(editBill.receivedNow) : Math.max(0, dsRound(received));
+  const balance = dsRound(grand - receivedNum);
+  const totLot = rows.reduce((s, r) => s + (Number(r.lot) || 0), 0);
+  const totWt = rows.reduce((s, r) => s + (Number(r.weight) || 0), 0);
+
+  const pickCustomer = (c) => {
+    setPickedKey(c ? dsCustomerKey(c) : '');
+    setCustomer(c ? { name: c.name, phone: c.phone || '', address: c.address || '' } : { name: '', phone: '', address: '' });
+  };
+  const typeName = (name) => {
+    const found = customers.find((c) => String(c.name).toLowerCase() === String(name).trim().toLowerCase());
+    if (found) pickCustomer(found); else setCustomer({ ...customer, name });
+  };
+
+  const save = () => {
+    setError('');
+    const cleanRows = rows.filter((r) => String(r.name).trim() || Number(r.weight) || Number(r.rate) || (r.manual && Number(r.amount)));
+    if (!String(invoiceNo).trim()) { setError('Invoice number likhiye.'); return; }
+    if (!customer.name.trim()) { setError('Party / customer ka naam likhiye.'); return; }
+    if (!cleanRows.length) { setError('Kam se kam ek item jodiye.'); return; }
+    if (cleanRows.some((r) => !String(r.name).trim())) { setError('Har line mein item ka naam likhiye.'); return; }
+    if (cleanRows.some((r) => !(siRowAmount(r, rateUnit) > 0))) { setError('Har item ka weight aur rate (ya amount) bhariye.'); return; }
+    if (!editing && receivedNum > Math.max(grand, net) + 0.005) { setError('Received amount total amount se zyada nahi ho sakta.'); return; }
+    const noTxt = String(invoiceNo).trim();
+    const dupe = (allDirectSales || []).find((b) => b.billNo === noTxt && (!editing || b.id !== editBill.id));
+    if (dupe) { setError(`${noTxt} pehle se hai. Doosra invoice number likhiye.`); return; }
+    const numMatch = noTxt.match(/(\d+)\s*$/);
+    const seq = numMatch ? Number(numMatch[1]) : (editing ? Number(editBill.seq) || 0 : siNextSeq(allDirectSales));
+    const id = editing ? editBill.id : dsNewId('DS');
+
+    // Money received now clears this party's oldest unpaid bills first, then this one.
+    const others = [];
+    let payments = editing ? editBill.payments || [] : [];
+    if (!editing && receivedNum > 0) {
+      let left = receivedNum;
+      openBills.forEach((b) => {
+        const take = dsRound(Math.min(left, dsDue(b)));
+        if (take <= 0) return;
+        left = dsRound(left - take);
+        others.push({ ...b, payments: [...(b.payments || []), { id: dsNewId('P'), date: receivedDate, amount: take, mode: payMode, note: `Received with ${noTxt}` }] });
+      });
+      const own = dsRound(Math.min(left, net));
+      if (own > 0) payments = [{ id: dsNewId('P'), date: receivedDate, amount: own, mode: payMode, note: 'At billing' }];
+    }
+
+    const bill = {
+      ...(editing ? editBill : {}),
+      id,
+      format: 'invoice',
+      billNo: noTxt,
+      seq,
+      date,
+      customer: { name: customer.name.trim(), phone: customer.phone.trim(), address: customer.address.trim() },
+      vehicleNo: vehicleNo.trim(),
+      driverMobile: driverMobile.trim(),
+      rateUnit,
+      rows: cleanRows.map((r) => ({
+        id: r.id,
+        name: String(r.name).trim(),
+        lot: r.lot === '' ? '' : Number(r.lot) || 0,
+        weight: Number(r.weight) || 0,
+        rate: dsRound(r.rate),
+        amount: siRowAmount(r, rateUnit),
+        manual: !!r.manual,
+      })),
+      charges: charges.filter((c) => String(c.label).trim() || Number(c.amount)).map((c) => ({ id: c.id, label: String(c.label).trim(), amount: dsRound(c.amount) })),
+      goodsTotal: goods,
+      chargesTotal,
+      subtotal: goods,
+      discount: 0,
+      total: net,
+      prevBalance: prev,
+      prevBalanceDate: prevDateTouched ? prevDate : autoPrevDate,
+      receivedNow: receivedNum,
+      receivedDate: editing ? editBill.receivedDate || '' : (receivedNum > 0 ? receivedDate : ''),
+      receivedMode: editing ? editBill.receivedMode || '' : (receivedNum > 0 ? payMode : ''),
+      payments,
+      note: note.trim(),
+      ...(editing ? { updatedAt: new Date().toISOString() } : { createdAt: new Date().toISOString() }),
+    };
+    onSave(bill, others);
+  };
+
+  const sumRow = (k, v, style = {}) => (
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, fontSize: 14, padding: '5px 0', ...style }}><span style={{ color: style.color || MUTED }}>{k}</span><b style={{ color: style.color || INK }}>{v}</b></div>
+  );
+  const rowGrid = '28px 1fr 70px 100px 100px 120px 32px';
+  return (
+    <div>
+      <button onClick={onCancel} style={{ ...dsBtn('transparent', LEAF), padding: 0, marginBottom: 12 }}><ArrowLeft size={15} /> {editing ? 'Back to invoice' : 'Back to bills'}</button>
+      <div style={{ ...dsCard, marginBottom: 12 }}>
+        <p style={{ margin: '0 0 12px', fontWeight: 800, fontSize: 15, color: INK }}>{editing ? `Edit ${editBill.billNo}` : 'New Sale Invoice'}</p>
+        <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr 1fr' : '160px 170px 200px', gap: 10, marginBottom: 12 }}>
+          <div><p style={dsLabel}>Invoice No.</p><input value={invoiceNo} onChange={(e) => setInvoiceNo(e.target.value)} style={dsInput} /></div>
+          <div><p style={dsLabel}>Date</p><input type="date" value={date} onChange={(e) => setDate(e.target.value || dsToday())} style={dsInput} /></div>
+          <div style={{ gridColumn: narrow ? '1 / -1' : 'auto' }}>
+            <p style={dsLabel}>Rate per</p>
+            <select value={rateUnit} onChange={(e) => setRateUnit(e.target.value)} style={dsInput}>{Object.entries(SI_RATE_UNITS).map(([k, u]) => <option key={k} value={k}>{u.label}</option>)}</select>
+          </div>
+        </div>
+        <p style={dsLabel}>Party / Customer</p>
+        <DsCustomerPicker customers={customers} selectedKey={pickedKey} onPick={pickCustomer} onNew={() => pickCustomer(null)} />
+        <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr' : '1fr 1fr 1fr', gap: 10, marginBottom: 10 }}>
+          <input value={customer.name} onChange={(e) => typeName(e.target.value)} placeholder="Party name *" style={dsInput} />
+          <input value={customer.phone} onChange={(e) => setCustomer({ ...customer, phone: e.target.value })} placeholder="Mobile number" inputMode="tel" style={dsInput} />
+          <input value={customer.address} onChange={(e) => setCustomer({ ...customer, address: e.target.value })} placeholder="Address (optional)" style={dsInput} />
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <div><p style={dsLabel}>Vehicle No.</p><input value={vehicleNo} onChange={(e) => setVehicleNo(e.target.value.toUpperCase())} placeholder="e.g. HR-45-D-5587" style={dsInput} /></div>
+          <div><p style={dsLabel}>Driver Mobile</p><input value={driverMobile} onChange={(e) => setDriverMobile(e.target.value)} placeholder="Driver ka number" inputMode="tel" style={dsInput} /></div>
+        </div>
+      </div>
+
+      <div style={{ ...dsCard, marginBottom: 12 }}>
+        <p style={{ margin: '0 0 4px', fontWeight: 800, fontSize: 15, color: INK }}>Items</p>
+        <p style={{ margin: '0 0 10px', fontSize: 11, color: MUTED }}>Amount = Weight × Rate {unit.per > 1 ? `÷ ${unit.per}` : ''} (paise chhod kar). Amount ko haath se bhi badal sakte hain.</p>
+        <datalist id="si-items">{itemNames.map((n) => <option key={n} value={n} />)}</datalist>
+        {!narrow && (
+          <div style={{ display: 'grid', gridTemplateColumns: rowGrid, gap: 8, marginBottom: 6 }}>
+            {['#', 'Item', 'Lot', 'Weight (kg)', `Rate ₹/${unit.short}`, 'Amount ₹', ''].map((h, i) => <p key={i} style={{ ...dsLabel, margin: 0 }}>{h}</p>)}
+          </div>
+        )}
+        {rows.map((r, i) => {
+          const amountInput = (
+            <div style={{ position: 'relative' }}>
+              <input
+                value={r.manual ? r.amount : String(siAutoAmount(r, rateUnit) || '')}
+                onChange={(e) => setRow(r.id, { amount: e.target.value, manual: true })}
+                placeholder="0"
+                inputMode="decimal"
+                style={{ ...dsInput, textAlign: 'right', fontWeight: 800, background: r.manual ? '#FFF8E6' : '#fff' }}
+              />
+              {r.manual && <button type="button" onClick={() => setRow(r.id, { manual: false, amount: '' })} title="Auto calculate" style={{ ...dsBtn('transparent', LEAF), padding: 0, fontSize: 11, marginTop: 2 }}><RotateCcw size={11} /> auto</button>}
+            </div>
+          );
+          const del = rows.length > 1 ? <button onClick={() => setRows(rows.filter((x) => x.id !== r.id))} style={{ ...dsBtn('transparent', TOMATO), padding: 4 }} aria-label="Remove item"><Trash2 size={16} /></button> : <span />;
+          return narrow ? (
+            <div key={r.id} style={{ border: `1px solid ${LINE}`, borderRadius: 10, padding: 10, marginBottom: 8, background: '#FBFAF6' }}>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 }}>
+                <span style={{ fontSize: 12, fontWeight: 800, color: MUTED }}>{i + 1}.</span>
+                <input list="si-items" value={r.name} onChange={(e) => setRow(r.id, { name: e.target.value })} placeholder="Item name" style={dsInput} />
+                {del}
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 8 }}>
+                <div><p style={{ ...dsLabel, fontSize: 10 }}>Lot</p><input value={r.lot} onChange={(e) => setRow(r.id, { lot: e.target.value })} placeholder="0" inputMode="decimal" style={dsInput} /></div>
+                <div><p style={{ ...dsLabel, fontSize: 10 }}>Weight kg</p><input value={r.weight} onChange={(e) => setRow(r.id, { weight: e.target.value })} placeholder="0" inputMode="decimal" style={dsInput} /></div>
+                <div><p style={{ ...dsLabel, fontSize: 10 }}>Rate/{unit.short}</p><input value={r.rate} onChange={(e) => setRow(r.id, { rate: e.target.value })} placeholder="0" inputMode="decimal" style={dsInput} /></div>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px', gap: 8, alignItems: 'start' }}>
+                <p style={{ ...dsLabel, margin: '10px 0 0', textAlign: 'right' }}>Amount ₹</p>
+                {amountInput}
+              </div>
+            </div>
+          ) : (
+            <div key={r.id} style={{ display: 'grid', gridTemplateColumns: rowGrid, gap: 8, alignItems: 'start', marginBottom: 8 }}>
+              <span style={{ fontSize: 12, fontWeight: 800, color: MUTED, textAlign: 'center', paddingTop: 10 }}>{i + 1}</span>
+              <input list="si-items" value={r.name} onChange={(e) => setRow(r.id, { name: e.target.value })} placeholder="Item name (type to search)" style={dsInput} />
+              <input value={r.lot} onChange={(e) => setRow(r.id, { lot: e.target.value })} placeholder="0" inputMode="decimal" style={dsInput} />
+              <input value={r.weight} onChange={(e) => setRow(r.id, { weight: e.target.value })} placeholder="0" inputMode="decimal" style={dsInput} />
+              <input value={r.rate} onChange={(e) => setRow(r.id, { rate: e.target.value })} placeholder="0" inputMode="decimal" style={dsInput} />
+              {amountInput}
+              {del}
+            </div>
+          );
+        })}
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+          <button onClick={() => setRows([...rows, siNewRow()])} style={dsBtn('#fff', LEAF, `1px dashed ${LEAF}`)}><Plus size={15} /> Add item</button>
+          <span style={{ fontSize: 13, color: MUTED }}>Lot <b style={{ color: INK }}>{siNum(totLot)}</b> · Weight <b style={{ color: INK }}>{siNum(totWt)} kg</b> · Goods <b style={{ color: INK }}>{dsMoney(goods)}</b></span>
+        </div>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr' : '1fr 1fr', gap: 12, marginBottom: 12 }}>
+        <div style={dsCard}>
+          <p style={{ margin: '0 0 4px', fontWeight: 800, fontSize: 15, color: INK }}>Additional Charges</p>
+          <p style={{ margin: '0 0 10px', fontSize: 11, color: MUTED }}>Ye goods amount mein jude jayenge. Naam bhi badal sakte hain.</p>
+          {charges.map((c) => (
+            <div key={c.id} style={{ display: 'grid', gridTemplateColumns: '1fr 110px 28px', gap: 8, alignItems: 'center', marginBottom: 8 }}>
+              <input value={c.label} onChange={(e) => setCharge(c.id, { label: e.target.value })} placeholder="Charge name" style={dsInput} />
+              <input value={c.amount} onChange={(e) => setCharge(c.id, { amount: e.target.value })} placeholder="0" inputMode="decimal" style={{ ...dsInput, textAlign: 'right' }} />
+              <button onClick={() => setCharges(charges.filter((x) => x.id !== c.id))} style={{ ...dsBtn('transparent', TOMATO), padding: 2 }} aria-label="Remove charge"><Trash2 size={15} /></button>
+            </div>
+          ))}
+          <button onClick={() => setCharges([...charges, { id: dsNewId('C'), label: '', amount: '' }])} style={{ ...dsBtn('#fff', LEAF, `1px dashed ${LEAF}`), marginTop: 2 }}><Plus size={15} /> Add charge</button>
+          <div style={{ borderTop: `1px solid ${LINE}`, marginTop: 10, paddingTop: 6 }}>
+            {sumRow('Goods amount', dsMoney(goods))}
+            {sumRow('Charges', `+ ${dsMoney(chargesTotal)}`)}
+            {sumRow('Net Invoice Total', dsMoney(net), { fontSize: 17, color: LEAF_DARK })}
+          </div>
+        </div>
+
+        <div style={dsCard}>
+          <p style={{ margin: '0 0 10px', fontWeight: 800, fontSize: 15, color: INK }}>Account Summary</p>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 150px', gap: 8, marginBottom: 4 }}>
+            <div>
+              <p style={dsLabel}>Previous balance ₹</p>
+              <input value={prevTouched ? prevBalance : String(autoPrev)} onChange={(e) => { setPrevTouched(true); setPrevBalance(e.target.value); }} inputMode="decimal" style={dsInput} />
+            </div>
+            <div>
+              <p style={dsLabel}>As on date</p>
+              <input type="date" value={prevDateTouched ? prevDate : autoPrevDate} onChange={(e) => { setPrevDateTouched(true); setPrevDate(e.target.value); }} style={dsInput} />
+            </div>
+          </div>
+          <p style={{ margin: '0 0 8px', fontSize: 11, color: MUTED }}>
+            App ke hisaab se is party ka purana baaki: <b>{dsMoney(autoPrev)}</b>
+            {prevTouched && <button type="button" onClick={() => { setPrevTouched(false); setPrevBalance(''); }} style={{ ...dsBtn('transparent', LEAF), padding: '0 0 0 6px', fontSize: 11 }}>use this</button>}
+          </p>
+          {sumRow('This invoice (net)', dsMoney(net))}
+          {sumRow('Total amount', dsMoney(grand), { color: INK, borderTop: `1px solid ${LINE}` })}
+          {!editing ? (
+            <div style={{ margin: '6px 0' }}>
+              <p style={dsLabel}>Amount received now ₹</p>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 150px', gap: 8 }}>
+                <input value={received} onChange={(e) => setReceived(e.target.value)} placeholder="0" inputMode="decimal" style={dsInput} />
+                <input type="date" value={receivedDate} onChange={(e) => setReceivedDate(e.target.value || dsToday())} style={dsInput} />
+              </div>
+              {receivedNum > 0 && (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+                  {DS_PAY_MODES.map((m) => (
+                    <button key={m.key} onClick={() => setPayMode(m.key)} style={{ ...dsBtn(payMode === m.key ? LEAF_DARK : '#fff', payMode === m.key ? '#fff' : INK, `1px solid ${payMode === m.key ? LEAF_DARK : LINE}`), padding: '6px 11px', borderRadius: 999, fontSize: 12 }}>{m.label}</button>
+                  ))}
+                </div>
+              )}
+              <p style={{ margin: '6px 0 0', fontSize: 11, color: MUTED }}>Jama rakam pehle party ke purane baaki bills mein judegi, phir is invoice mein.</p>
+            </div>
+          ) : (
+            <>
+              {sumRow('Amount received (at billing)', dsMoney(receivedNum))}
+              <p style={{ margin: '0 0 6px', fontSize: 11, color: MUTED }}>Naya payment invoice kholkar "Payments" mein jodiye.</p>
+            </>
+          )}
+          {sumRow('Total balance due', dsMoney(balance), { fontSize: 17, color: balance > 0 ? TOMATO : LEAF, borderTop: `1px solid ${LINE}` })}
+          <p style={{ ...dsLabel, marginTop: 10 }}>Note (optional)</p>
+          <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="e.g. 2 crates return" style={dsInput} />
+        </div>
+      </div>
+
+      {error && <p style={{ margin: '0 0 10px', fontSize: 13, fontWeight: 700, color: TOMATO }}>{error}</p>}
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <button disabled={saving} onClick={save} style={{ ...dsBtn(LEAF, '#fff'), padding: '11px 20px', fontSize: 14, opacity: saving ? 0.6 : 1, flex: narrow ? 1 : 'none' }}>{saving ? 'Saving…' : (editing ? 'Save changes' : 'Save invoice')}</button>
+        <button onClick={onCancel} style={dsBtn('#fff', INK, `1px solid ${LINE}`)}>Cancel</button>
+      </div>
+    </div>
+  );
+}
+
+// Read-only view of a saved Sale Invoice inside the bill detail screen.
+function SiBillSummary({ bill, narrow }) {
+  const unit = SI_RATE_UNITS[bill.rateUnit] || SI_RATE_UNITS.qtl;
+  const prev = dsRound(bill.prevBalance);
+  const grand = dsRound(prev + (Number(bill.total) || 0));
+  const balance = dsRound(grand - dsRound(bill.receivedNow));
+  const line = (k, v, strong, color) => (
+    <div style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0', fontWeight: strong ? 800 : 400 }}><span style={{ color: strong ? (color || INK) : MUTED }}>{k}</span><span style={{ color: color || INK }}>{v}</span></div>
+  );
+  const th = { padding: '6px 4px', textAlign: 'right' };
+  const td = { padding: '7px 4px', textAlign: 'right' };
+  return (
+    <>
+      {(bill.vehicleNo || bill.driverMobile) && (
+        <p style={{ margin: '8px 0 0', fontSize: 12, color: MUTED }}>🚚 {bill.vehicleNo || '-'}{bill.driverMobile ? ` · Driver ${bill.driverMobile}` : ''}</p>
+      )}
+      <div style={{ overflowX: 'auto', marginTop: 12 }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13, minWidth: narrow ? 460 : 0 }}>
+          <thead>
+            <tr style={{ textAlign: 'left', color: MUTED, fontSize: 11, textTransform: 'uppercase' }}>
+              <th style={{ padding: '6px 4px' }}>#</th><th style={{ padding: '6px 4px' }}>Item</th><th style={th}>Lot</th><th style={th}>Weight</th><th style={th}>Rate/{unit.short}</th><th style={th}>Amount</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(bill.rows || []).map((r, i) => (
+              <tr key={r.id || i} style={{ borderTop: `1px solid ${LINE}` }}>
+                <td style={{ padding: '7px 4px', color: MUTED }}>{i + 1}</td>
+                <td style={{ padding: '7px 4px', fontWeight: 700, color: INK }}>{r.name}</td>
+                <td style={td}>{r.lot === '' ? '' : siNum(r.lot)}</td>
+                <td style={td}>{siNum(r.weight)} kg</td>
+                <td style={td}>{dsMoney(r.rate)}</td>
+                <td style={{ ...td, fontWeight: 700 }}>{dsMoney(r.amount)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr' : '1fr 1fr', gap: 16, marginTop: 10, fontSize: 14 }}>
+        <div>
+          <p style={{ ...dsLabel, marginTop: 6 }}>Additional charges</p>
+          {line('Goods amount', dsMoney(bill.goodsTotal ?? bill.subtotal))}
+          {(bill.charges || []).map((c) => <div key={c.id}>{line(`+ ${c.label || 'Charge'}`, Number(c.amount) ? dsMoney(c.amount) : '-')}</div>)}
+          <div style={{ borderTop: `1px solid ${LINE}`, marginTop: 4 }}>{line('Net invoice total', dsMoney(bill.total), true, LEAF_DARK)}</div>
+        </div>
+        <div>
+          <p style={{ ...dsLabel, marginTop: 6 }}>Account summary (printed)</p>
+          {line(`Previous balance${bill.prevBalanceDate ? ` (${dsDate(bill.prevBalanceDate)})` : ''}`, dsMoney(prev))}
+          {line('This invoice (net)', dsMoney(bill.total))}
+          {line('Total amount', dsMoney(grand), true)}
+          {line(`Amount received${bill.receivedDate ? ` (${dsDate(bill.receivedDate)})` : ''}`, dsMoney(bill.receivedNow))}
+          <div style={{ borderTop: `1px solid ${LINE}`, marginTop: 4 }}>{line('Total balance due', dsMoney(balance), true, balance > 0 ? TOMATO : LEAF)}</div>
+        </div>
+      </div>
+      <div style={{ marginLeft: 'auto', maxWidth: 280, marginTop: 10, fontSize: 14, borderTop: `1px dashed ${LINE}`, paddingTop: 6 }}>
+        {line('Is invoice par paid', dsMoney(dsPaid(bill)), false, LEAF)}
+        {line('Is invoice ka baaki', dsMoney(dsDue(bill)), true, dsDue(bill) > 0 ? TOMATO : INK)}
+      </div>
+    </>
+  );
+}
+
 function DsBillForm({ items, directSales, allDirectSales, savedCustomers = [], onSave, onCancel, saving }) {
   const narrow = useDsNarrow();
   const [date, setDate] = useState(dsToday());
@@ -6090,7 +6740,7 @@ function DsBillForm({ items, directSales, allDirectSales, savedCustomers = [], o
     const bad = clean.find((r) => !String(r.name).trim() || !(Number(r.qty) > 0) || !(Number(r.rate) >= 0) || r.rate === '');
     if (bad) { setError('Har item ka naam, quantity aur rate bhariye.'); return; }
     if (receivedNum > total + 0.005) { setError('Received amount total se zyada nahi ho sakta.'); return; }
-    const seq = (allDirectSales || []).reduce((m, b) => Math.max(m, Number(b.seq) || 0), 0) + 1;
+    const seq = (allDirectSales || []).filter((b) => !isSaleInvoice(b)).reduce((m, b) => Math.max(m, Number(b.seq) || 0), 0) + 1;
     const id = dsNewId('DS');
     const bill = {
       id,
@@ -6216,7 +6866,7 @@ function DsBillForm({ items, directSales, allDirectSales, savedCustomers = [], o
   );
 }
 
-function DsBillDetail({ bill, company, onBack, onSave, onDelete }) {
+function DsBillDetail({ bill, company, onBack, onSave, onDelete, onEdit }) {
   const narrow = useDsNarrow();
   const [amount, setAmount] = useState('');
   const [mode, setMode] = useState('cash');
@@ -6240,7 +6890,7 @@ function DsBillDetail({ bill, company, onBack, onSave, onDelete }) {
   const pdf = async () => {
     setPdfBusy(true);
     setMsg('');
-    try { await downloadDirectSaleBillPdf(bill, company); } catch (e) { setMsg('PDF nahi ban paya. Internet check karke dobara try kariye.'); }
+    try { await (isSaleInvoice(bill) ? downloadSaleInvoicePdf(bill, company) : downloadDirectSaleBillPdf(bill, company)); } catch (e) { setMsg('PDF nahi ban paya. Internet check karke dobara try kariye.'); }
     setPdfBusy(false);
   };
 
@@ -6255,6 +6905,7 @@ function DsBillDetail({ bill, company, onBack, onSave, onDelete }) {
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <DsStatusPill bill={bill} />
+            {isSaleInvoice(bill) && onEdit && <button onClick={onEdit} style={dsBtn('#fff', LEAF, `1px solid ${LEAF}`)}><Pencil size={14} /> Edit</button>}
             <button disabled={pdfBusy} onClick={pdf} style={dsBtn(LEAF, '#fff')}><Download size={15} /> {pdfBusy ? 'Preparing…' : 'Download PDF'}</button>
           </div>
         </div>
@@ -6263,6 +6914,7 @@ function DsBillDetail({ bill, company, onBack, onSave, onDelete }) {
           {bill.customer?.phone && <p style={{ margin: '2px 0 0', fontSize: 12, color: MUTED }}>📞 {bill.customer.phone}</p>}
           {bill.customer?.address && <p style={{ margin: '2px 0 0', fontSize: 12, color: MUTED }}>{bill.customer.address}</p>}
         </div>
+        {isSaleInvoice(bill) ? <SiBillSummary bill={bill} narrow={narrow} /> : (<>
         <div style={{ overflowX: 'auto', marginTop: 12 }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13, minWidth: narrow ? 420 : 0 }}>
             <thead>
@@ -6290,6 +6942,7 @@ function DsBillDetail({ bill, company, onBack, onSave, onDelete }) {
           <div style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0' }}><span style={{ color: MUTED }}>Paid</span><b style={{ color: LEAF }}>{dsMoney(paid)}</b></div>
           <div style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0' }}><span style={{ color: MUTED }}>Udhaar baaki</span><b style={{ color: due > 0 ? TOMATO : INK }}>{dsMoney(due)}</b></div>
         </div>
+        </>)}
         {bill.note && <p style={{ margin: '10px 0 0', fontSize: 12, color: MUTED }}>Note: {bill.note}</p>}
       </div>
 
@@ -6337,7 +6990,8 @@ function DsBillDetail({ bill, company, onBack, onSave, onDelete }) {
 
 function DirectSaleTab({ directSales, allDirectSales, savedCustomers = [], items, company, onSave, onDelete, onSaveCustomer }) {
   const narrow = useDsNarrow();
-  const [view, setView] = useState('list'); // 'list' | 'new' | 'bill'
+  const [view, setView] = useState('list'); // 'list' | 'new' | 'bill' | 'edit'
+  const [billFormat, setBillFormat] = usePersistedState('dsBillFormat', 'bill'); // 'bill' | 'invoice'
   const [openId, setOpenId] = useState(null);
   const [tab, setTab] = useState('bills'); // 'bills' | 'customers'
   const [search, setSearch] = useState('');
@@ -6373,16 +7027,19 @@ function DirectSaleTab({ directSales, allDirectSales, savedCustomers = [], items
     return Object.values(map).sort((a, b) => b.due - a.due || b.total - a.total || String(a.name).localeCompare(String(b.name)));
   }, [sorted, savedCustomers]);
 
-  const doSave = async (bill, openAfter) => {
+  const doSave = async (bill, openAfter, others = []) => {
     setSaving(true);
     setSaveError('');
     try {
+      // Older bills that a Sale Invoice's received money paid off.
+      await Promise.all(others.map((b) => onSave(b)));
       await onSave(bill);
       // A new bill also remembers its customer for the dropdown next time.
       if (openAfter && onSaveCustomer && bill.customer?.name) {
         Promise.resolve(onSaveCustomer(bill.customer)).catch(() => {});
       }
       if (openAfter) { setOpenId(bill.id); setView('bill'); }
+      else if (view === 'edit') setView('bill');
     } catch (e) {
       setSaveError('Bill save nahi hua. Internet check karke dobara try kariye.');
     } finally {
@@ -6395,7 +7052,23 @@ function DirectSaleTab({ directSales, allDirectSales, savedCustomers = [], items
     return (
       <div>
         {saveError && <p style={{ margin: '0 0 10px', fontSize: 13, fontWeight: 700, color: TOMATO }}>{saveError}</p>}
-        <DsBillForm items={items} directSales={directSales} allDirectSales={allDirectSales} savedCustomers={savedCustomers} saving={saving} onCancel={() => setView('list')} onSave={(b) => doSave(b, true)} />
+        <div style={{ ...dsCard, padding: 10, marginBottom: 12, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span style={{ ...dsLabel, margin: 0 }}>Format</span>
+          {[{ key: 'bill', label: 'Normal Bill' }, { key: 'invoice', label: 'Sale Invoice (Lot / Weight)' }].map((f) => (
+            <button key={f.key} onClick={() => setBillFormat(f.key)} style={{ ...dsBtn(billFormat === f.key ? LEAF_DARK : '#fff', billFormat === f.key ? '#fff' : INK, `1px solid ${billFormat === f.key ? LEAF_DARK : LINE}`), padding: '7px 14px', borderRadius: 999, fontSize: 12 }}>{f.label}</button>
+          ))}
+        </div>
+        {billFormat === 'invoice'
+          ? <DsInvoiceForm items={items} directSales={directSales} allDirectSales={allDirectSales} savedCustomers={savedCustomers} saving={saving} onCancel={() => setView('list')} onSave={(b, others) => doSave(b, true, others)} />
+          : <DsBillForm items={items} directSales={directSales} allDirectSales={allDirectSales} savedCustomers={savedCustomers} saving={saving} onCancel={() => setView('list')} onSave={(b) => doSave(b, true)} />}
+      </div>
+    );
+  }
+  if (view === 'edit' && openBill && isSaleInvoice(openBill)) {
+    return (
+      <div>
+        {saveError && <p style={{ margin: '0 0 10px', fontSize: 13, fontWeight: 700, color: TOMATO }}>{saveError}</p>}
+        <DsInvoiceForm key={openBill.id} editBill={openBill} items={items} directSales={directSales} allDirectSales={allDirectSales} savedCustomers={savedCustomers} saving={saving} onCancel={() => setView('bill')} onSave={(b) => doSave(b, false)} />
       </div>
     );
   }
@@ -6406,6 +7079,7 @@ function DirectSaleTab({ directSales, allDirectSales, savedCustomers = [], items
         company={company}
         onBack={() => { setView('list'); setOpenId(null); }}
         onSave={(b) => doSave(b, false)}
+        onEdit={() => setView('edit')}
         onDelete={async (id) => { await onDelete(id); setView('list'); setOpenId(null); }}
       />
     );
