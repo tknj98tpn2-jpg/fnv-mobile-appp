@@ -2089,6 +2089,9 @@ function VendorItemLinkerMobile({ vendorId, vendorItemIds, items, onToggle }) {
 }
 
 const COMPANY_NAME = 'NILGIRI FNV SUPPLIER COMPANY';
+// Printed on Direct Sale bills and Sale Invoices.
+const COMPANY_ADDRESS = '48 Deshmukh Heights, Sanchar Nagar, Deendayal, Jabalpur (M.P.)';
+const COMPANY_CONTACT = '+91 99813 24558';
 
 // Role permissions were previously editable in the Users & Roles UI but never
 // actually enforced anywhere — every section was visible regardless. This is the
@@ -5705,7 +5708,7 @@ async function downloadDirectSaleBillPdf(bill, company) {
 
   // ── Header: logo | company | document title ──
   let y = X;
-  const headH = 32;
+  const headH = 36;
   box(X, y, W, headH);
   const logo = 26;
   try { doc.addImage(LOGO_DATA_URI, 'PNG', X + 3, y + 3, logo, logo); } catch (e) { /* print without logo */ }
@@ -5723,7 +5726,8 @@ async function downloadDirectSaleBillPdf(bill, company) {
   doc.setFontSize(8.5);
   doc.setTextColor(...GREY);
   let ay = y + (companyName.length > 26 ? 19 : 16.5);
-  if (company?.address) { doc.splitTextToSize(String(company.address), cw).slice(0, 2).forEach((l) => { doc.text(l, cx, ay); ay += 4; }); }
+  doc.splitTextToSize(COMPANY_ADDRESS, cw).slice(0, 2).forEach((l) => { doc.text(l, cx, ay); ay += 4; });
+  doc.text(`Contact: ${COMPANY_CONTACT}`, cx, ay); ay += 4;
   if (company?.fssai) { doc.text(`FSSAI Lic. No: ${company.fssai}`, cx, ay); ay += 4; }
   doc.setFont('helvetica', 'italic');
   doc.setTextColor(...LEAF_RGB);
@@ -6116,7 +6120,7 @@ async function downloadSaleInvoicePdf(bill, company) {
 
   // ── Header: logo | company | title ──
   let y = X;
-  const headH = 32;
+  const headH = 36;
   box(X, y, W, headH);
   const logo = 26;
   try { doc.addImage(LOGO_DATA_URI, 'PNG', X + 3, y + 3, logo, logo); } catch (e) { /* print without logo */ }
@@ -6134,7 +6138,8 @@ async function downloadSaleInvoicePdf(bill, company) {
   doc.setFontSize(8.5);
   doc.setTextColor(...GREY);
   let ay = y + (companyName.length > 26 ? 19 : 16.5);
-  if (company?.address) { doc.splitTextToSize(String(company.address), cw).slice(0, 2).forEach((l) => { doc.text(l, cx, ay); ay += 4; }); }
+  doc.splitTextToSize(COMPANY_ADDRESS, cw).slice(0, 2).forEach((l) => { doc.text(l, cx, ay); ay += 4; });
+  doc.text(`Contact: ${COMPANY_CONTACT}`, cx, ay); ay += 4;
   if (company?.fssai) { doc.text(`FSSAI Lic. No: ${company.fssai}`, cx, ay); ay += 4; }
   doc.setFont('helvetica', 'italic');
   doc.setTextColor(...LEAF_RGB);
@@ -6200,7 +6205,7 @@ async function downloadSaleInvoicePdf(bill, company) {
   // ── Items ──
   const rows = bill.rows || [];
   const body = rows.map((r, i) => [i + 1, r.name, r.lot === '' || r.lot == null ? '' : siNum(r.lot), siNum(r.weight), siNum(r.rate), siNum(r.amount)]);
-  while (body.length < 7) body.push(['', '', '', '', '', '']);
+  while (body.length < 6) body.push(['', '', '', '', '', '']);
   const totLot = rows.reduce((s, r) => s + (Number(r.lot) || 0), 0);
   const totWt = rows.reduce((s, r) => s + (Number(r.weight) || 0), 0);
   doc.autoTable({
@@ -6247,7 +6252,7 @@ async function downloadSaleInvoicePdf(bill, company) {
   const wordsH = Math.max(15, rightH - leftTableH);
   const sectionH = Math.max(leftTableH + wordsH, rightH);
   const signH = 26;
-  if (y + sectionH + 15 + signH + 12 > pageH - X) { doc.addPage(); drawFrame(); y = X + 2; }
+  if (y + sectionH + 15 + signH + 9 > pageH - X) { doc.addPage(); drawFrame(); y = X + 2; }
   const drawTable = (x, title, list) => {
     box(x, y, half, 6 + list.length * rowH);
     doc.setFillColor(...TINT);
