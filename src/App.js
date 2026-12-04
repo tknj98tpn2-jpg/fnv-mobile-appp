@@ -6390,6 +6390,32 @@ function DsInvoiceForm({ items, directSales, allDirectSales, savedCustomers = []
   const totWtAuto = dsRound(rows.reduce((s, r) => s + (Number(r.weight) || 0), 0));
   const totWt = weightOverride != null ? dsRound(weightOverride) : totWtAuto;
   const avgPerKg = siAvgPerKg(goods, totWt);
+  // Typing an average price re-prices every line from the rates they had when
+  // the box was entered, in the same proportion, so lot-to-lot differences stay.
+  const [avgDraft, setAvgDraft] = useState(null);
+  const [avgBase, setAvgBase] = useState(null);
+  const startAvgEdit = () => { setAvgBase(rows); setAvgDraft(avgPerKg ? String(avgPerKg) : ''); };
+  const changeAvg = (v) => {
+    setAvgDraft(v);
+    const target = Number(v);
+    const base = avgBase || rows;
+    if (!(target > 0) || !(totWt > 0)) return;
+    const roundRate = (n) => (unit.per > 1 ? Math.round(n) : dsRound(n));
+    const baseGoods = base.reduce((s2, r) => s2 + siRowAmount(r, rateUnit), 0);
+    const factor = baseGoods > 0 ? (target * totWt) / baseGoods : 0;
+    setRows(base.map((r) => {
+      if (factor > 0) {
+        return {
+          ...r,
+          rate: r.rate === '' ? r.rate : String(roundRate((Number(r.rate) || 0) * factor)),
+          amount: r.manual ? String(Math.floor((Number(r.amount) || 0) * factor)) : r.amount,
+        };
+      }
+      // No amounts yet: give every weighed line this price.
+      return Number(r.weight) > 0 ? { ...r, rate: String(roundRate(target * unit.per)), manual: false, amount: '' } : r;
+    }));
+    setGoodsOverride(null);
+  };
 
   const pickCustomer = (c) => {
     setPickedKey(c ? dsCustomerKey(c) : '');
@@ -6576,7 +6602,17 @@ function DsInvoiceForm({ items, directSales, allDirectSales, savedCustomers = []
             </div>
             <div>
               <p style={{ ...dsLabel, fontSize: 10 }}>Avg price / kg</p>
-              <div title="Total amount ÷ Total weight" style={{ ...dsInput, background: '#EAF3DE', borderColor: '#CFE0BC', textAlign: 'right', fontWeight: 800, color: LEAF_DARK }}>{avgPerKg ? `₹${siNum(avgPerKg)}` : '—'}</div>
+              <input
+                title="Total amount ÷ Total weight — badlenge to upar sab lot ke rate badal jayenge"
+                value={avgDraft != null ? avgDraft : (avgPerKg ? String(avgPerKg) : '')}
+                onFocus={startAvgEdit}
+                onBlur={() => { setAvgDraft(null); setAvgBase(null); }}
+                onChange={(e) => changeAvg(e.target.value)}
+                placeholder="₹/kg"
+                inputMode="decimal"
+                style={{ ...dsInput, background: '#EAF3DE', borderColor: '#9DBF86', textAlign: 'right', fontWeight: 800, color: LEAF_DARK }}
+              />
+              <p style={{ margin: '2px 0 0', fontSize: 10, color: MUTED }}>Badlein → sab lot ke rate badlenge</p>
             </div>
           </div>
         </div>
