@@ -6047,6 +6047,7 @@ const siAutoAmount = (r, rateUnit) => Math.floor(((Number(r.weight) || 0) * (Num
 const siRowAmount = (r, rateUnit) => (r.manual ? dsRound(r.amount) : siAutoAmount(r, rateUnit));
 // Average price per kg = amount ÷ weight, so it follows a hand-edited amount.
 const siAvgPerKg = (amount, weight) => ((Number(weight) || 0) > 0 ? dsRound((Number(amount) || 0) / Number(weight)) : 0);
+const siBillWeight = (bill) => (bill.totalWeight != null ? Number(bill.totalWeight) : (bill.rows || []).reduce((s, r) => s + (Number(r.weight) || 0), 0));
 const siNewRow = () => ({ id: dsNewId('R'), name: '', lot: '', weight: '', rate: '', amount: '', manual: false });
 const siNextSeq = (allDirectSales) => (allDirectSales || []).filter(isSaleInvoice).reduce((m, b) => Math.max(m, Number(b.seq) || 0), 0) + 1;
 const siInvoiceNo = (seq) => `SI-${String(seq).padStart(4, '0')}`;
@@ -6209,7 +6210,7 @@ async function downloadSaleInvoicePdf(bill, company) {
   const body = rows.map((r, i) => [i + 1, r.name, r.lot === '' || r.lot == null ? '' : siNum(r.lot), siNum(r.weight), siNum(r.rate), siNum(r.amount)]);
   while (body.length < 6) body.push(['', '', '', '', '', '']);
   const totLot = rows.reduce((s, r) => s + (Number(r.lot) || 0), 0);
-  const totWt = rows.reduce((s, r) => s + (Number(r.weight) || 0), 0);
+  const totWt = bill.totalWeight != null ? Number(bill.totalWeight) : rows.reduce((s, r) => s + (Number(r.weight) || 0), 0);
   doc.autoTable({
     head: [['S.No', 'Item Description', 'Lot', 'Weight (Kg)', `Rate (Rs./${unit.short})`, 'Amount (Rs.)']],
     body,
@@ -6362,6 +6363,9 @@ function DsInvoiceForm({ items, directSales, allDirectSales, savedCustomers = []
   const [payMode, setPayMode] = useState('cash');
   const [receivedDate, setReceivedDate] = useState(dsToday());
   const [note, setNote] = useState(() => (editing ? editBill.note || '' : ''));
+  // Totals row overrides: null = add up the lines, else what was typed.
+  const [weightOverride, setWeightOverride] = useState(() => (editing && editBill.weightOverride != null ? String(editBill.weightOverride) : null));
+  const [goodsOverride, setGoodsOverride] = useState(() => (editing && editBill.goodsOverride != null ? String(editBill.goodsOverride) : null));
   const [error, setError] = useState('');
   const [pickedKey, setPickedKey] = useState(() => (editing && editBill.customer?.name ? dsCustomerKey(editBill.customer) : ''));
 
@@ -6374,7 +6378,8 @@ function DsInvoiceForm({ items, directSales, allDirectSales, savedCustomers = []
   const unit = SI_RATE_UNITS[rateUnit] || SI_RATE_UNITS.qtl;
   const setRow = (id, patch) => setRows((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
   const setCharge = (id, patch) => setCharges((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
-  const goods = dsRound(rows.reduce((s, r) => s + siRowAmount(r, rateUnit), 0));
+  const goodsAuto = dsRound(rows.reduce((s, r) => s + siRowAmount(r, rateUnit), 0));
+  const goods = goodsOverride != null ? dsRound(goodsOverride) : goodsAuto;
   const chargesTotal = dsRound(charges.reduce((s, c) => s + (Number(c.amount) || 0), 0));
   const net = dsRound(goods + chargesTotal);
   const prev = prevTouched ? dsRound(prevBalance) : autoPrev;
@@ -6382,7 +6387,9 @@ function DsInvoiceForm({ items, directSales, allDirectSales, savedCustomers = []
   const receivedNum = editing ? dsRound(editBill.receivedNow) : Math.max(0, dsRound(received));
   const balance = dsRound(grand - receivedNum);
   const totLot = rows.reduce((s, r) => s + (Number(r.lot) || 0), 0);
-  const totWt = rows.reduce((s, r) => s + (Number(r.weight) || 0), 0);
+  const totWtAuto = dsRound(rows.reduce((s, r) => s + (Number(r.weight) || 0), 0));
+  const totWt = weightOverride != null ? dsRound(weightOverride) : totWtAuto;
+  const avgPerKg = siAvgPerKg(goods, totWt);
 
   const pickCustomer = (c) => {
     setPickedKey(c ? dsCustomerKey(c) : '');
@@ -6446,6 +6453,11 @@ function DsInvoiceForm({ items, directSales, allDirectSales, savedCustomers = []
       })),
       charges: charges.filter((c) => String(c.label).trim() || Number(c.amount)).map((c) => ({ id: c.id, label: String(c.label).trim(), amount: dsRound(c.amount) })),
       goodsTotal: goods,
+      totalLot: totLot,
+      totalWeight: totWt,
+      weightOverride: weightOverride != null ? totWt : null,
+      goodsOverride: goodsOverride != null ? goods : null,
+      avgPerKg,
       chargesTotal,
       subtotal: goods,
       discount: 0,
@@ -6465,7 +6477,7 @@ function DsInvoiceForm({ items, directSales, allDirectSales, savedCustomers = []
   const sumRow = (k, v, style = {}) => (
     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, fontSize: 14, padding: '5px 0', ...style }}><span style={{ color: style.color || MUTED }}>{k}</span><b style={{ color: style.color || INK }}>{v}</b></div>
   );
-  const rowGrid = '28px 1fr 64px 96px 96px 120px 96px 32px';
+  const rowGrid = '28px 1fr 70px 100px 100px 120px 32px';
   return (
     <div>
       <button onClick={onCancel} style={{ ...dsBtn('transparent', LEAF), padding: 0, marginBottom: 12 }}><ArrowLeft size={15} /> {editing ? 'Back to invoice' : 'Back to bills'}</button>
@@ -6498,7 +6510,7 @@ function DsInvoiceForm({ items, directSales, allDirectSales, savedCustomers = []
         <datalist id="si-items">{itemNames.map((n) => <option key={n} value={n} />)}</datalist>
         {!narrow && (
           <div style={{ display: 'grid', gridTemplateColumns: rowGrid, gap: 8, marginBottom: 6 }}>
-            {['#', 'Item', 'Lot', 'Weight (kg)', `Rate ₹/${unit.short}`, 'Amount ₹', 'Avg ₹/kg', ''].map((h, i) => <p key={i} style={{ ...dsLabel, margin: 0 }}>{h}</p>)}
+            {['#', 'Item', 'Lot', 'Weight (kg)', `Rate ₹/${unit.short}`, 'Amount ₹', ''].map((h, i) => <p key={i} style={{ ...dsLabel, margin: 0 }}>{h}</p>)}
           </div>
         )}
         {rows.map((r, i) => {
@@ -6514,10 +6526,6 @@ function DsInvoiceForm({ items, directSales, allDirectSales, savedCustomers = []
               {r.manual && <button type="button" onClick={() => setRow(r.id, { manual: false, amount: '' })} title="Auto calculate" style={{ ...dsBtn('transparent', LEAF), padding: 0, fontSize: 11, marginTop: 2 }}><RotateCcw size={11} /> auto</button>}
             </div>
           );
-          const avg = siAvgPerKg(siRowAmount(r, rateUnit), r.weight);
-          const avgBox = (
-            <div title="Average price per kg (Amount ÷ Weight)" style={{ ...dsInput, background: '#EAF3DE', borderColor: '#CFE0BC', textAlign: 'right', fontWeight: 800, color: LEAF_DARK }}>{avg ? `₹${siNum(avg)}` : '—'}</div>
-          );
           const del = rows.length > 1 ? <button onClick={() => setRows(rows.filter((x) => x.id !== r.id))} style={{ ...dsBtn('transparent', TOMATO), padding: 4 }} aria-label="Remove item"><Trash2 size={16} /></button> : <span />;
           return narrow ? (
             <div key={r.id} style={{ border: `1px solid ${LINE}`, borderRadius: 10, padding: 10, marginBottom: 8, background: '#FBFAF6' }}>
@@ -6531,9 +6539,9 @@ function DsInvoiceForm({ items, directSales, allDirectSales, savedCustomers = []
                 <div><p style={{ ...dsLabel, fontSize: 10 }}>Weight kg</p><input value={r.weight} onChange={(e) => setRow(r.id, { weight: e.target.value })} placeholder="0" inputMode="decimal" style={dsInput} /></div>
                 <div><p style={{ ...dsLabel, fontSize: 10 }}>Rate/{unit.short}</p><input value={r.rate} onChange={(e) => setRow(r.id, { rate: e.target.value })} placeholder="0" inputMode="decimal" style={dsInput} /></div>
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, alignItems: 'start' }}>
-                <div><p style={{ ...dsLabel, fontSize: 10 }}>Amount ₹</p>{amountInput}</div>
-                <div><p style={{ ...dsLabel, fontSize: 10 }}>Avg price / kg</p>{avgBox}</div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px', gap: 8, alignItems: 'start' }}>
+                <p style={{ ...dsLabel, margin: '10px 0 0', textAlign: 'right' }}>Amount ₹</p>
+                {amountInput}
               </div>
             </div>
           ) : (
@@ -6544,14 +6552,33 @@ function DsInvoiceForm({ items, directSales, allDirectSales, savedCustomers = []
               <input value={r.weight} onChange={(e) => setRow(r.id, { weight: e.target.value })} placeholder="0" inputMode="decimal" style={dsInput} />
               <input value={r.rate} onChange={(e) => setRow(r.id, { rate: e.target.value })} placeholder="0" inputMode="decimal" style={dsInput} />
               {amountInput}
-              {avgBox}
               {del}
             </div>
           );
         })}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
-          <button onClick={() => setRows([...rows, siNewRow()])} style={dsBtn('#fff', LEAF, `1px dashed ${LEAF}`)}><Plus size={15} /> Add item</button>
-          <span style={{ fontSize: 13, color: MUTED }}>Lot <b style={{ color: INK }}>{siNum(totLot)}</b> · Weight <b style={{ color: INK }}>{siNum(totWt)} kg</b> · Goods <b style={{ color: INK }}>{dsMoney(goods)}</b></span>
+        <button onClick={() => setRows([...rows, siNewRow()])} style={{ ...dsBtn('#fff', LEAF, `1px dashed ${LEAF}`), marginTop: 4 }}><Plus size={15} /> Add item</button>
+        <div style={{ marginTop: 12, padding: 10, borderRadius: 10, background: '#F6F3EA', border: `1px solid ${LINE}` }}>
+          <p style={{ ...dsLabel, margin: '0 0 8px' }}>Total (badal sakte hain)</p>
+          <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr 1fr' : '90px 1fr 1fr 1fr', gap: 8, alignItems: 'start' }}>
+            <div>
+              <p style={{ ...dsLabel, fontSize: 10 }}>Lot</p>
+              <div style={{ ...dsInput, background: 'transparent', fontWeight: 800 }}>{siNum(totLot)}</div>
+            </div>
+            <div>
+              <p style={{ ...dsLabel, fontSize: 10 }}>Total weight (kg)</p>
+              <input value={weightOverride != null ? weightOverride : String(totWtAuto || '')} onChange={(e) => setWeightOverride(e.target.value)} placeholder="0" inputMode="decimal" style={{ ...dsInput, textAlign: 'right', fontWeight: 800, background: weightOverride != null ? '#FFF8E6' : '#fff' }} />
+              {weightOverride != null && <button type="button" onClick={() => setWeightOverride(null)} style={{ ...dsBtn('transparent', LEAF), padding: 0, fontSize: 11, marginTop: 2 }}><RotateCcw size={11} /> auto ({siNum(totWtAuto)})</button>}
+            </div>
+            <div>
+              <p style={{ ...dsLabel, fontSize: 10 }}>Total amount ₹</p>
+              <input value={goodsOverride != null ? goodsOverride : String(goodsAuto || '')} onChange={(e) => setGoodsOverride(e.target.value)} placeholder="0" inputMode="decimal" style={{ ...dsInput, textAlign: 'right', fontWeight: 800, background: goodsOverride != null ? '#FFF8E6' : '#fff' }} />
+              {goodsOverride != null && <button type="button" onClick={() => setGoodsOverride(null)} style={{ ...dsBtn('transparent', LEAF), padding: 0, fontSize: 11, marginTop: 2 }}><RotateCcw size={11} /> auto ({siNum(goodsAuto)})</button>}
+            </div>
+            <div>
+              <p style={{ ...dsLabel, fontSize: 10 }}>Avg price / kg</p>
+              <div title="Total amount ÷ Total weight" style={{ ...dsInput, background: '#EAF3DE', borderColor: '#CFE0BC', textAlign: 'right', fontWeight: 800, color: LEAF_DARK }}>{avgPerKg ? `₹${siNum(avgPerKg)}` : '—'}</div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -6646,10 +6673,10 @@ function SiBillSummary({ bill, narrow }) {
         <p style={{ margin: '8px 0 0', fontSize: 12, color: MUTED }}>🚚 {bill.vehicleNo || '-'}{bill.driverMobile ? ` · Driver ${bill.driverMobile}` : ''}</p>
       )}
       <div style={{ overflowX: 'auto', marginTop: 12 }}>
-        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13, minWidth: narrow ? 540 : 0 }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13, minWidth: narrow ? 460 : 0 }}>
           <thead>
             <tr style={{ textAlign: 'left', color: MUTED, fontSize: 11, textTransform: 'uppercase' }}>
-              <th style={{ padding: '6px 4px' }}>#</th><th style={{ padding: '6px 4px' }}>Item</th><th style={th}>Lot</th><th style={th}>Weight</th><th style={th}>Rate/{unit.short}</th><th style={th}>Amount</th><th style={th}>Avg/kg</th>
+              <th style={{ padding: '6px 4px' }}>#</th><th style={{ padding: '6px 4px' }}>Item</th><th style={th}>Lot</th><th style={th}>Weight</th><th style={th}>Rate/{unit.short}</th><th style={th}>Amount</th>
             </tr>
           </thead>
           <tbody>
@@ -6661,10 +6688,19 @@ function SiBillSummary({ bill, narrow }) {
                 <td style={td}>{siNum(r.weight)} kg</td>
                 <td style={td}>{dsMoney(r.rate)}</td>
                 <td style={{ ...td, fontWeight: 700 }}>{dsMoney(r.amount)}</td>
-                <td style={{ ...td, color: LEAF }}>{siAvgPerKg(r.amount, r.weight) ? dsMoney(siAvgPerKg(r.amount, r.weight)) : '—'}</td>
               </tr>
             ))}
           </tbody>
+          <tfoot>
+            <tr style={{ borderTop: `2px solid ${LINE}`, fontWeight: 800, color: INK }}>
+              <td style={{ padding: '7px 4px' }} />
+              <td style={{ padding: '7px 4px' }}>Total{siAvgPerKg(bill.goodsTotal ?? bill.subtotal, siBillWeight(bill)) ? <span style={{ fontWeight: 700, color: LEAF, marginLeft: 8 }}>Avg ₹{siNum(siAvgPerKg(bill.goodsTotal ?? bill.subtotal, siBillWeight(bill)))}/kg</span> : null}</td>
+              <td style={td}>{siNum((bill.rows || []).reduce((s, r) => s + (Number(r.lot) || 0), 0))}</td>
+              <td style={td}>{siNum(siBillWeight(bill))} kg</td>
+              <td style={td} />
+              <td style={td}>{dsMoney(bill.goodsTotal ?? bill.subtotal)}</td>
+            </tr>
+          </tfoot>
         </table>
       </div>
       <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr' : '1fr 1fr', gap: 16, marginTop: 10, fontSize: 14 }}>
