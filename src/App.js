@@ -6031,7 +6031,7 @@ function DsCustomerPicker({ customers, selectedKey, onPick, onNew }) {
 // ── Sale Invoice (mandi-style) format for Direct Sale ──
 // Same `directSales` collection as the normal bill (so totals, udhaar and
 // payments all work the same), marked with format: 'invoice'.
-const SI_DEFAULT_CHARGES = ['Advance', 'Mandi Fee', 'Commission', 'Net / Pipe / Thermocol', 'Labour Charges'];
+const SI_DEFAULT_CHARGES = ['Advance', 'Mandi Fee', 'Commission', 'Net / Pipe / Thermocol', 'Labour Charges', 'Transportation + Award'];
 const SI_RATE_UNITS = {
   qtl: { label: 'Quintal (100 kg)', short: 'Qtl', per: 100 },
   kg: { label: 'Kg', short: 'Kg', per: 1 },
