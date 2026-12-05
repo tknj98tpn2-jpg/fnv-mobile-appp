@@ -6763,6 +6763,482 @@ function SiBillSummary({ bill, narrow }) {
   );
 }
 
+// ── ITC Invoice format (Bill of Supply with GSTIN, PO number, HSN) ──
+// Same `directSales` collection, marked format: 'itc'. Firm / bank / buyer
+// details are filled in from the last ITC invoice so they are typed once.
+const isItcInvoice = (b) => b?.format === 'itc';
+const ITC_DEFAULT_TERMS = 'Thank you for doing business with us.';
+const itcNewRow = () => ({ id: dsNewId('R'), name: '', code: '', hsn: '', qty: '', unit: 'Kg', rate: '', amount: '', manual: false });
+const itcAutoAmount = (r) => dsRound((Number(r.qty) || 0) * (Number(r.rate) || 0));
+const itcRowAmount = (r) => (r.manual ? dsRound(r.amount) : itcAutoAmount(r));
+const itcMoney = (n) => `Rs. ${dsRound(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+// Next number after the last ITC invoice: 2026007 → 2026008, ITC-0007 → ITC-0008.
+function itcNextNo(allDirectSales) {
+  const list = (allDirectSales || []).filter(isItcInvoice).sort((a, b) => (Number(b.seq) || 0) - (Number(a.seq) || 0) || String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  const last = list[0]?.billNo || '';
+  const m = String(last).match(/^(.*?)(\d+)$/);
+  if (m) return `${m[1]}${String(Number(m[2]) + 1).padStart(m[2].length, '0')}`;
+  return `${new Date().getFullYear()}001`;
+}
+
+async function downloadItcInvoicePdf(bill, company) {
+  const jsPDF = await loadJsPdf();
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageW = doc.internal.pageSize.getWidth();
+  const GREEN = [27, 46, 29];
+  const LEAF_RGB = [47, 93, 52];
+  const INK_RGB = [30, 30, 28];
+  const GREY = [95, 95, 88];
+  const M = 14;
+  const W = pageW - M * 2;
+  const seller = bill.seller || {};
+  const sellerName = seller.name || company?.name || COMPANY_NAME;
+
+  // ── Firm block (left) + logo (right) ──
+  let y = 18;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(15);
+  doc.setTextColor(...GREEN);
+  const nameLines = doc.splitTextToSize(sellerName, W - 40);
+  doc.text(nameLines, M, y);
+  y += nameLines.length * 6.2;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.setTextColor(...INK_RGB);
+  const firm = [];
+  if (seller.address) doc.splitTextToSize(seller.address, W - 45).forEach((l) => firm.push(l));
+  if (seller.phone) firm.push(`Phone no.: ${seller.phone}`);
+  if (seller.email) firm.push(`Email: ${seller.email}`);
+  if (seller.gstin) firm.push(`GSTIN: ${seller.gstin}`);
+  if (seller.pan) firm.push(`PAN: ${seller.pan}`);
+  firm.forEach((l) => { doc.text(l, M, y); y += 4.6; });
+  try { doc.addImage(LOGO_DATA_URI, 'PNG', pageW - M - 26, 12, 26, 26); } catch (e) { /* no logo */ }
+  y = Math.max(y, 42) + 1;
+  doc.setDrawColor(...LEAF_RGB);
+  doc.setLineWidth(0.6);
+  doc.line(M, y, pageW - M, y);
+  y += 8;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(15);
+  doc.setTextColor(...LEAF_RGB);
+  doc.text('Bill of Supply', pageW / 2, y, { align: 'center' });
+  y += 10;
+
+  // ── Bill To | Ship To | Invoice Details ──
+  const colW = W / 3;
+  const billTo = bill.billTo || {};
+  const shipTo = bill.shipSame ? billTo : (bill.shipTo || {});
+  doc.setFontSize(9.5);
+  doc.setTextColor(...INK_RGB);
+  doc.text('Bill To', M, y);
+  doc.text('Ship To', M + colW, y);
+  doc.text('Invoice Details', pageW - M, y, { align: 'right' });
+  const block = (party, x, boldName) => {
+    let by = y + 6.5;
+    doc.setFont('helvetica', boldName ? 'bold' : 'normal');
+    doc.setFontSize(9);
+    const lines = doc.splitTextToSize([party.name, party.address].filter(Boolean).join(', '), colW - 4);
+    doc.text(lines, x, by);
+    by += lines.length * 4.3 + 1.5;
+    doc.setFont('helvetica', 'normal');
+    if (party.gstin) { doc.text(`GSTIN Number: ${party.gstin}`, x, by); by += 4.3; }
+    return by;
+  };
+  const yA = block(billTo, M, true);
+  const yB = block(shipTo, M + colW, false);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.5);
+  let iy = y + 6.5;
+  [['Invoice No.', bill.billNo], ['Date', dsDate(bill.date).replace(/\//g, '-')], ...(bill.poNumber ? [['PO number', bill.poNumber]] : [])].forEach(([k, v]) => {
+    doc.text(`${k}: ${v || '-'}`, pageW - M, iy, { align: 'right' });
+    iy += 5;
+  });
+  y = Math.max(yA, yB, iy) + 6;
+
+  // ── Items ──
+  const rows = bill.rows || [];
+  const totQty = rows.reduce((s, r) => s + (Number(r.qty) || 0), 0);
+  doc.autoTable({
+    head: [['#', 'Item Name', 'HSN/ SAC', 'Quantity', 'Unit', 'Price/ Unit', 'Amount']],
+    body: rows.map((r, i) => [i + 1, { content: r.code ? `${r.name}\n(Item Code - ${r.code})` : r.name, itemName: r.name }, r.hsn || '', siNum(r.qty), r.unit || '', itcMoney(r.rate), itcMoney(r.amount)]),
+    foot: [['', 'Total', '', siNum(totQty), '', '', itcMoney(bill.subtotal)]],
+    startY: y,
+    margin: { left: M, right: M, bottom: 20 },
+    theme: 'plain',
+    showFoot: 'lastPage',
+    styles: { font: 'helvetica', fontSize: 9.5, cellPadding: { top: 2.6, bottom: 2.6, left: 2, right: 2 }, textColor: INK_RGB, valign: 'middle' },
+    headStyles: { fillColor: LEAF_RGB, textColor: 255, fontStyle: 'bold' },
+    footStyles: { fontStyle: 'bold', textColor: INK_RGB, fillColor: [255, 255, 255] },
+    columnStyles: {
+      0: { cellWidth: 9 },
+      1: { cellWidth: 58 },
+      2: { halign: 'center', cellWidth: 24 },
+      3: { halign: 'center', cellWidth: 22 },
+      4: { halign: 'center', cellWidth: 16 },
+      5: { halign: 'right', cellWidth: 26 },
+      6: { halign: 'right' },
+    },
+    didParseCell: (d) => {
+      if (d.section === 'head') d.cell.styles.halign = d.column.index <= 1 ? 'left' : (d.column.index >= 5 ? 'right' : 'center');
+      if (d.section === 'foot') d.cell.styles.halign = d.column.index === 3 ? 'center' : (d.column.index === 6 ? 'right' : 'left');
+    },
+    // Item name bold, item code normal on the next line.
+    willDrawCell: (d) => {
+      if (d.section === 'body' && d.column.index === 1 && d.cell.raw?.itemName && d.cell.text.length > 1) {
+        d.cell.text = d.cell.text.map(() => '');
+      }
+    },
+    didDrawCell: (d) => {
+      if (d.section === 'body' && d.column.index === 1 && d.cell.raw?.itemName) {
+        const raw = d.cell.raw;
+        if (!String(raw.content).includes('\n(Item Code')) return;
+        const x = d.cell.x + 2;
+        let ty = d.cell.y + 5.4;
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(9.5);
+        doc.setTextColor(...INK_RGB);
+        const nl = doc.splitTextToSize(raw.itemName, d.cell.width - 4);
+        doc.text(nl, x, ty);
+        ty += nl.length * 4.2;
+        doc.setFont('helvetica', 'normal');
+        doc.text(String(raw.content).split('\n').slice(1), x, ty);
+      }
+    },
+  });
+  const tEnd = doc.lastAutoTable.finalY;
+  doc.setDrawColor(...LEAF_RGB);
+  doc.setLineWidth(0.3);
+  // rule above the total row and under the table
+  const footH = 8.2;
+  doc.line(M, tEnd - footH, pageW - M, tEnd - footH);
+  doc.line(M, tEnd, pageW - M, tEnd);
+  y = tEnd + 8;
+
+  // ── Left: description, words, terms | Right: totals, signatory ──
+  const leftW = W * 0.5;
+  const rx = M + W * 0.56;
+  const rw = pageW - M - rx;
+  if (y > 220) { doc.addPage(); y = 20; }
+  let ly = y;
+  const head = (t) => { doc.setFont('helvetica', 'bold'); doc.setFontSize(9.5); doc.setTextColor(...INK_RGB); doc.text(t, M, ly); ly += 6; };
+  const para = (t) => {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9.3);
+    doc.setTextColor(...INK_RGB);
+    const lines = doc.splitTextToSize(String(t), leftW);
+    doc.text(lines, M, ly);
+    ly += lines.length * 4.4 + 4;
+  };
+  if (String(bill.description || '').trim()) { head('Description'); para(bill.description); }
+  head('Invoice Amount In Words');
+  para(dsAmountInWords(bill.total).replace(/ Only$/, ' only'));
+  if (String(bill.terms || '').trim()) { head('Terms And Conditions'); para(bill.terms); }
+
+  let ry = y - 4.5;
+  const paid = dsPaid(bill);
+  const lines = [['Sub Total', itcMoney(bill.subtotal)]];
+  if (Number(bill.discount) > 0) lines.push(['Discount', `- ${itcMoney(bill.discount)}`]);
+  lines.push(['Total', itcMoney(bill.total), true], ['Received', itcMoney(paid)], ['Balance', itcMoney(dsDue(bill))]);
+  lines.forEach(([k, v, hi]) => {
+    if (hi) { doc.setFillColor(...LEAF_RGB); doc.rect(rx, ry, rw, 7.4, 'F'); }
+    doc.setFont('helvetica', hi ? 'bold' : 'normal');
+    doc.setFontSize(9.8);
+    doc.setTextColor(...(hi ? [255, 255, 255] : INK_RGB));
+    doc.text(k, rx + 2, ry + 5.1);
+    doc.text(v, rx + rw - 2, ry + 5.1, { align: 'right' });
+    ry += 7.4;
+  });
+  doc.setDrawColor(...GREY);
+  doc.setLineWidth(0.3);
+  doc.line(rx, ry, rx + rw, ry);
+  ry += 9;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.5);
+  doc.setTextColor(...INK_RGB);
+  doc.text(doc.splitTextToSize(`For: ${sellerName}`, rw), rx + rw / 2, ry, { align: 'center' });
+  // space for the signature / stamp
+  const signY = ry + 4; // space left for the signature / stamp
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.text('Authorized Signatory', rx + rw / 2, signY + 25, { align: 'center' });
+
+  doc.save(`${String(bill.billNo).replace(/[^A-Za-z0-9-]+/g, '_')}_${String(billTo.name || 'invoice').replace(/[^A-Za-z0-9]+/g, '_').slice(0, 30)}.pdf`);
+}
+
+function DsItcForm({ items, directSales, allDirectSales, savedCustomers = [], editBill, company, onSave, onCancel, saving }) {
+  const narrow = useDsNarrow();
+  const editing = !!editBill;
+  // The newest ITC invoice supplies firm, bank and buyer details for a new one.
+  const last = useMemo(() => (allDirectSales || []).filter(isItcInvoice).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))[0] || null, [allDirectSales]);
+  const src = editing ? editBill : last;
+  const [invoiceNo, setInvoiceNo] = useState(() => (editing ? editBill.billNo : itcNextNo(allDirectSales)));
+  const [date, setDate] = useState(() => (editing ? editBill.date : dsToday()));
+  const [poNumber, setPoNumber] = useState(() => (editing ? editBill.poNumber || '' : ''));
+  const [seller, setSeller] = useState(() => ({
+    name: src?.seller?.name || company?.name || COMPANY_NAME,
+    address: src?.seller?.address || COMPANY_ADDRESS,
+    phone: src?.seller?.phone || COMPANY_CONTACT,
+    email: src?.seller?.email || '',
+    gstin: src?.seller?.gstin || '',
+    pan: src?.seller?.pan || '',
+  }));
+  const [billTo, setBillTo] = useState(() => ({ name: src?.billTo?.name || '', address: src?.billTo?.address || '', gstin: src?.billTo?.gstin || '' }));
+  const [shipSame, setShipSame] = useState(() => (src ? src.shipSame !== false : true));
+  const [shipTo, setShipTo] = useState(() => ({ name: src?.shipTo?.name || '', address: src?.shipTo?.address || '', gstin: src?.shipTo?.gstin || '' }));
+  const [rows, setRows] = useState(() => (editing && (editBill.rows || []).length
+    ? editBill.rows.map((r) => ({ id: r.id || dsNewId('R'), name: r.name || '', code: r.code || '', hsn: r.hsn || '', qty: String(r.qty ?? ''), unit: r.unit || 'Kg', rate: String(r.rate ?? ''), amount: String(r.amount ?? ''), manual: !!r.manual }))
+    : [itcNewRow()]));
+  const [description, setDescription] = useState(() => (src ? src.description || '' : `Name - ${company?.name || COMPANY_NAME}\nAC no - \nIFSC - `));
+  const [terms, setTerms] = useState(() => (src ? src.terms ?? ITC_DEFAULT_TERMS : ITC_DEFAULT_TERMS));
+  const [payMode, setPayMode] = useState('credit');
+  const [received, setReceived] = useState('');
+  const [showFirm, setShowFirm] = useState(() => !src?.seller?.gstin);
+  const [error, setError] = useState('');
+
+  const customers = useMemo(() => dsCustomerOptions(directSales, savedCustomers), [directSales, savedCustomers]);
+  const itemNames = useMemo(() => items.map((it) => it.name).filter(Boolean).sort((a, b) => a.localeCompare(b)), [items]);
+  // Item code / HSN remembered from earlier ITC invoices, by item name.
+  const pastItems = useMemo(() => {
+    const m = {};
+    (allDirectSales || []).filter(isItcInvoice).sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || ''))).forEach((b) => (b.rows || []).forEach((r) => {
+      if (r.name) m[String(r.name).trim().toLowerCase()] = { name: String(r.name).trim(), code: r.code || '', hsn: r.hsn || '', unit: r.unit || 'Kg', rate: r.rate };
+    }));
+    return m;
+  }, [allDirectSales]);
+  const buyerGstin = useMemo(() => {
+    const m = {};
+    (allDirectSales || []).filter(isItcInvoice).forEach((b) => { if (b.billTo?.name && b.billTo?.gstin) m[String(b.billTo.name).trim().toLowerCase()] = b.billTo.gstin; });
+    return m;
+  }, [allDirectSales]);
+
+  const setRow = (id, patch) => setRows((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+  const onItemName = (id, name) => {
+    const past = pastItems[String(name).trim().toLowerCase()];
+    setRows((prev) => prev.map((r) => (r.id === id ? { ...r, name, ...(past ? { code: r.code || past.code, hsn: r.hsn || past.hsn, unit: past.unit || r.unit, rate: r.rate || String(past.rate ?? '') } : {}) } : r)));
+  };
+  const subtotal = dsRound(rows.reduce((s, r) => s + itcRowAmount(r), 0));
+  const total = subtotal;
+  const receivedNum = editing ? dsPaid(editBill) : (payMode === 'credit' ? 0 : Math.max(0, dsRound(received)));
+  const balance = dsRound(Math.max(0, total - receivedNum));
+  const totQty = rows.reduce((s, r) => s + (Number(r.qty) || 0), 0);
+
+  const pickBuyer = (c) => {
+    if (!c) { setBillTo({ name: '', address: '', gstin: '' }); return; }
+    setBillTo({ name: c.name, address: c.address || '', gstin: buyerGstin[String(c.name).trim().toLowerCase()] || '' });
+  };
+
+  const save = () => {
+    setError('');
+    const clean = rows.filter((r) => String(r.name).trim() || Number(r.qty) || Number(r.rate));
+    const noTxt = String(invoiceNo).trim();
+    if (!noTxt) { setError('Invoice number likhiye.'); return; }
+    if (!billTo.name.trim()) { setError('Bill To mein party ka naam likhiye.'); return; }
+    if (!clean.length) { setError('Kam se kam ek item jodiye.'); return; }
+    if (clean.some((r) => !String(r.name).trim() || !(Number(r.qty) > 0))) { setError('Har item ka naam aur quantity bhariye.'); return; }
+    if (clean.some((r) => !(itcRowAmount(r) > 0))) { setError('Har item ka price (ya amount) bhariye.'); return; }
+    if (!editing && receivedNum > total + 0.005) { setError('Received amount total se zyada nahi ho sakta.'); return; }
+    if ((allDirectSales || []).some((b) => b.billNo === noTxt && (!editing || b.id !== editBill.id))) { setError(`${noTxt} pehle se hai. Doosra invoice number likhiye.`); return; }
+    const numMatch = noTxt.match(/(\d+)\s*$/);
+    const t = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, String(v || '').trim()]));
+    const bt = t(billTo);
+    const bill = {
+      ...(editing ? editBill : {}),
+      id: editing ? editBill.id : dsNewId('DS'),
+      format: 'itc',
+      billNo: noTxt,
+      seq: numMatch ? Number(numMatch[1]) : 0,
+      date,
+      poNumber: poNumber.trim(),
+      seller: t(seller),
+      billTo: bt,
+      shipSame,
+      shipTo: shipSame ? bt : t(shipTo),
+      customer: { name: bt.name, phone: editing ? editBill.customer?.phone || '' : '', address: bt.address },
+      rows: clean.map((r) => ({ id: r.id, name: String(r.name).trim(), code: String(r.code || '').trim(), hsn: String(r.hsn || '').trim(), qty: Number(r.qty), unit: String(r.unit || '').trim(), rate: dsRound(r.rate), amount: itcRowAmount(r), manual: !!r.manual })),
+      subtotal,
+      discount: 0,
+      total,
+      description: description.trim(),
+      terms: terms.trim(),
+      payments: editing ? editBill.payments || [] : (receivedNum > 0 ? [{ id: dsNewId('P'), date, amount: receivedNum, mode: payMode, note: 'At billing' }] : []),
+      note: editing ? editBill.note || '' : '',
+      ...(editing ? { updatedAt: new Date().toISOString() } : { createdAt: new Date().toISOString() }),
+    };
+    onSave(bill);
+  };
+
+  const field = (labelText, value, onChange, props = {}) => (
+    <div style={props.wrapStyle}>
+      <p style={dsLabel}>{labelText}</p>
+      {props.multi
+        ? <textarea value={value} onChange={(e) => onChange(e.target.value)} rows={props.rows || 2} placeholder={props.placeholder} style={{ ...dsInput, resize: 'vertical' }} />
+        : <input value={value} onChange={(e) => onChange(e.target.value)} placeholder={props.placeholder} inputMode={props.inputMode} style={dsInput} />}
+    </div>
+  );
+  const partyBox = (title, party, setParty) => (
+    <div style={{ display: 'grid', gap: 8 }}>
+      {field(`${title} — name *`, party.name, (v) => setParty({ ...party, name: v }), { placeholder: 'e.g. ITC LIMITED ABD' })}
+      {field('Address', party.address, (v) => setParty({ ...party, address: v }), { multi: true, placeholder: 'Poora address' })}
+      {field('GSTIN Number', party.gstin, (v) => setParty({ ...party, gstin: v.toUpperCase() }), { placeholder: 'e.g. 07AAACI5950L1ZC' })}
+    </div>
+  );
+  const rowGrid = '24px 1.6fr 1fr 0.9fr 70px 70px 90px 110px 28px';
+  return (
+    <div>
+      <button onClick={onCancel} style={{ ...dsBtn('transparent', LEAF), padding: 0, marginBottom: 12 }}><ArrowLeft size={15} /> {editing ? 'Back to invoice' : 'Back to bills'}</button>
+
+      <div style={{ ...dsCard, marginBottom: 12 }}>
+        <p style={{ margin: '0 0 12px', fontWeight: 800, fontSize: 15, color: INK }}>{editing ? `Edit ${editBill.billNo}` : 'New ITC Invoice'}</p>
+        <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr 1fr' : '170px 170px 1fr', gap: 10 }}>
+          {field('Invoice No.', invoiceNo, setInvoiceNo)}
+          <div><p style={dsLabel}>Date</p><input type="date" value={date} onChange={(e) => setDate(e.target.value || dsToday())} style={dsInput} /></div>
+          {field('PO number', poNumber, setPoNumber, { placeholder: 'e.g. 5300005276', wrapStyle: { gridColumn: narrow ? '1 / -1' : 'auto' } })}
+        </div>
+      </div>
+
+      <div style={{ ...dsCard, marginBottom: 12 }}>
+        <button type="button" onClick={() => setShowFirm(!showFirm)} style={{ ...dsBtn('transparent', INK), padding: 0, width: '100%', justifyContent: 'space-between' }}>
+          <span style={{ fontWeight: 800, fontSize: 15 }}>Firm details (aapki company)</span>
+          <span style={{ fontSize: 12, color: LEAF }}>{showFirm ? 'Band karein' : 'Dekhein / badlein'}</span>
+        </button>
+        {!showFirm && <p style={{ margin: '6px 0 0', fontSize: 12, color: MUTED }}>{seller.name}{seller.gstin ? ` · GSTIN ${seller.gstin}` : ' · GSTIN nahi bhara'}</p>}
+        {showFirm && (
+          <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr' : '1fr 1fr', gap: 10, marginTop: 12 }}>
+            {field('Firm name', seller.name, (v) => setSeller({ ...seller, name: v }))}
+            {field('Phone no.', seller.phone, (v) => setSeller({ ...seller, phone: v }), { inputMode: 'tel' })}
+            {field('Address', seller.address, (v) => setSeller({ ...seller, address: v }), { multi: true, wrapStyle: { gridColumn: narrow ? 'auto' : '1 / -1' } })}
+            {field('Email', seller.email, (v) => setSeller({ ...seller, email: v }), { placeholder: 'e.g. nilgiri@gmail.com' })}
+            {field('GSTIN', seller.gstin, (v) => setSeller({ ...seller, gstin: v.toUpperCase() }))}
+            {field('PAN', seller.pan, (v) => setSeller({ ...seller, pan: v.toUpperCase() }))}
+            <p style={{ margin: 0, fontSize: 11, color: MUTED, gridColumn: narrow ? 'auto' : '1 / -1' }}>Ek baar bhariye — agle ITC invoice mein apne aap aa jayega.</p>
+          </div>
+        )}
+      </div>
+
+      <div style={{ ...dsCard, marginBottom: 12 }}>
+        <p style={{ margin: '0 0 10px', fontWeight: 800, fontSize: 15, color: INK }}>Party</p>
+        <DsCustomerPicker customers={customers} selectedKey={billTo.name ? dsCustomerKey({ name: billTo.name }) : ''} onPick={pickBuyer} onNew={() => pickBuyer(null)} />
+        <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr' : '1fr 1fr', gap: 16 }}>
+          <div>
+            <p style={{ margin: '0 0 6px', fontWeight: 800, fontSize: 13, color: LEAF }}>Bill To</p>
+            {partyBox('Bill To', billTo, setBillTo)}
+          </div>
+          <div>
+            <p style={{ margin: '0 0 6px', fontWeight: 800, fontSize: 13, color: LEAF }}>Ship To</p>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: INK, marginBottom: 8, cursor: 'pointer' }}>
+              <input type="checkbox" checked={shipSame} onChange={(e) => setShipSame(e.target.checked)} /> Bill To jaisa hi
+            </label>
+            {!shipSame && partyBox('Ship To', shipTo, setShipTo)}
+          </div>
+        </div>
+      </div>
+
+      <div style={{ ...dsCard, marginBottom: 12 }}>
+        <p style={{ margin: '0 0 4px', fontWeight: 800, fontSize: 15, color: INK }}>Items</p>
+        <p style={{ margin: '0 0 10px', fontSize: 11, color: MUTED }}>Amount = Quantity × Price. Amount haath se bhi badal sakte hain. Item code / HSN pichhle ITC invoice se yaad rehta hai.</p>
+        <datalist id="itc-items">{Array.from(new Set([...Object.values(pastItems).map((x) => x.name), ...itemNames])).map((n) => <option key={n} value={n} />)}</datalist>
+        {!narrow && (
+          <div style={{ display: 'grid', gridTemplateColumns: rowGrid, gap: 6, marginBottom: 6 }}>
+            {['#', 'Item name', 'Item code', 'HSN/SAC', 'Qty', 'Unit', 'Price ₹', 'Amount ₹', ''].map((h, i) => <p key={i} style={{ ...dsLabel, margin: 0 }}>{h}</p>)}
+          </div>
+        )}
+        {rows.map((r, i) => {
+          const amountInput = (
+            <div>
+              <input value={r.manual ? r.amount : String(itcAutoAmount(r) || '')} onChange={(e) => setRow(r.id, { amount: e.target.value, manual: true })} placeholder="0" inputMode="decimal" style={{ ...dsInput, textAlign: 'right', fontWeight: 800, background: r.manual ? '#FFF8E6' : '#fff' }} />
+              {r.manual && <button type="button" onClick={() => setRow(r.id, { manual: false, amount: '' })} style={{ ...dsBtn('transparent', LEAF), padding: 0, fontSize: 11, marginTop: 2 }}><RotateCcw size={11} /> auto</button>}
+            </div>
+          );
+          const del = rows.length > 1 ? <button onClick={() => setRows(rows.filter((x) => x.id !== r.id))} style={{ ...dsBtn('transparent', TOMATO), padding: 4 }} aria-label="Remove item"><Trash2 size={16} /></button> : <span />;
+          const small = (lbl, el) => <div><p style={{ ...dsLabel, fontSize: 10 }}>{lbl}</p>{el}</div>;
+          const inp = (key, ph, mode, extra = {}) => <input value={r[key]} onChange={(e) => setRow(r.id, { [key]: e.target.value })} placeholder={ph} inputMode={mode} style={{ ...dsInput, ...extra }} />;
+          return narrow ? (
+            <div key={r.id} style={{ border: `1px solid ${LINE}`, borderRadius: 10, padding: 10, marginBottom: 8, background: '#FBFAF6' }}>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 }}>
+                <span style={{ fontSize: 12, fontWeight: 800, color: MUTED }}>{i + 1}.</span>
+                <input list="itc-items" value={r.name} onChange={(e) => onItemName(r.id, e.target.value)} placeholder="Item name" style={dsInput} />
+                {del}
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 8 }}>
+                {small('Item code', inp('code', 'optional'))}
+                {small('HSN/SAC', inp('hsn', 'e.g. 07096010', 'numeric'))}
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 0.8fr 1fr', gap: 8, marginBottom: 8 }}>
+                {small('Quantity', inp('qty', '0', 'decimal'))}
+                {small('Unit', inp('unit', 'Kg'))}
+                {small('Price ₹', inp('rate', '0', 'decimal'))}
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px', gap: 8, alignItems: 'start' }}>
+                <p style={{ ...dsLabel, margin: '10px 0 0', textAlign: 'right' }}>Amount ₹</p>
+                {amountInput}
+              </div>
+            </div>
+          ) : (
+            <div key={r.id} style={{ display: 'grid', gridTemplateColumns: rowGrid, gap: 6, alignItems: 'start', marginBottom: 8 }}>
+              <span style={{ fontSize: 12, fontWeight: 800, color: MUTED, textAlign: 'center', paddingTop: 10 }}>{i + 1}</span>
+              <input list="itc-items" value={r.name} onChange={(e) => onItemName(r.id, e.target.value)} placeholder="Item name" style={dsInput} />
+              {inp('code', 'optional')}
+              {inp('hsn', 'HSN', 'numeric')}
+              {inp('qty', '0', 'decimal')}
+              {inp('unit', 'Kg')}
+              {inp('rate', '0', 'decimal')}
+              {amountInput}
+              {del}
+            </div>
+          );
+        })}
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+          <button onClick={() => setRows([...rows, itcNewRow()])} style={dsBtn('#fff', LEAF, `1px dashed ${LEAF}`)}><Plus size={15} /> Add item</button>
+          <span style={{ fontSize: 13, color: MUTED }}>Total qty <b style={{ color: INK }}>{siNum(totQty)}</b> · Total <b style={{ color: INK }}>{dsMoney(total)}</b></span>
+        </div>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr' : '1fr 1fr', gap: 12, marginBottom: 12 }}>
+        <div style={{ ...dsCard, display: 'grid', gap: 10, alignContent: 'start' }}>
+          {field('Description (bank details)', description, setDescription, { multi: true, rows: 4 })}
+          {field('Terms and conditions', terms, setTerms, { multi: true, rows: 2 })}
+        </div>
+        <div style={dsCard}>
+          <p style={{ margin: '0 0 10px', fontWeight: 800, fontSize: 15, color: INK }}>Total</p>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 14, marginBottom: 6 }}><span style={{ color: MUTED }}>Sub Total</span><b>{dsMoney(subtotal)}</b></div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 17, fontWeight: 800, color: '#fff', background: LEAF, borderRadius: 6, padding: '6px 8px', marginBottom: 10 }}><span>Total</span><span>{dsMoney(total)}</span></div>
+          {!editing ? (
+            <>
+              <p style={dsLabel}>Payment</p>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                {[{ key: 'credit', label: 'Baad mein (Udhaar)' }, ...DS_PAY_MODES].map((m) => (
+                  <button key={m.key} onClick={() => setPayMode(m.key)} style={{ ...dsBtn(payMode === m.key ? LEAF_DARK : '#fff', payMode === m.key ? '#fff' : INK, `1px solid ${payMode === m.key ? LEAF_DARK : LINE}`), padding: '6px 11px', borderRadius: 999, fontSize: 12 }}>{m.label}</button>
+                ))}
+              </div>
+              {payMode !== 'credit' && <input value={received} onChange={(e) => setReceived(e.target.value)} placeholder="Received ₹" inputMode="decimal" style={{ ...dsInput, marginBottom: 8 }} />}
+            </>
+          ) : <p style={{ margin: '0 0 6px', fontSize: 11, color: MUTED }}>Naya payment invoice kholkar "Payments" mein jodiye.</p>}
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 14, marginBottom: 4 }}><span style={{ color: MUTED }}>Received</span><b style={{ color: LEAF }}>{dsMoney(receivedNum)}</b></div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 14 }}><span style={{ color: MUTED }}>Balance</span><b style={{ color: balance > 0 ? TOMATO : INK }}>{dsMoney(balance)}</b></div>
+        </div>
+      </div>
+
+      {error && <p style={{ margin: '0 0 10px', fontSize: 13, fontWeight: 700, color: TOMATO }}>{error}</p>}
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <button disabled={saving} onClick={save} style={{ ...dsBtn(LEAF, '#fff'), padding: '11px 20px', fontSize: 14, opacity: saving ? 0.6 : 1, flex: narrow ? 1 : 'none' }}>{saving ? 'Saving…' : (editing ? 'Save changes' : 'Save invoice')}</button>
+        <button onClick={onCancel} style={dsBtn('#fff', INK, `1px solid ${LINE}`)}>Cancel</button>
+      </div>
+    </div>
+  );
+}
+
+// Extra lines on the bill detail screen for an ITC invoice.
+function ItcBillInfo({ bill }) {
+  const ship = bill.shipSame ? null : bill.shipTo;
+  return (
+    <div style={{ marginTop: 8, fontSize: 12, color: MUTED, display: 'grid', gap: 2 }}>
+      {bill.poNumber && <span>PO number: <b style={{ color: INK }}>{bill.poNumber}</b></span>}
+      {bill.billTo?.gstin && <span>GSTIN: <b style={{ color: INK }}>{bill.billTo.gstin}</b></span>}
+      {ship?.name && <span>Ship to: {[ship.name, ship.address, ship.gstin && `GSTIN ${ship.gstin}`].filter(Boolean).join(', ')}</span>}
+    </div>
+  );
+}
+
 function DsBillForm({ items, directSales, allDirectSales, savedCustomers = [], onSave, onCancel, saving }) {
   const narrow = useDsNarrow();
   const [date, setDate] = useState(dsToday());
@@ -6825,7 +7301,7 @@ function DsBillForm({ items, directSales, allDirectSales, savedCustomers = [], o
     const bad = clean.find((r) => !String(r.name).trim() || !(Number(r.qty) > 0) || !(Number(r.rate) >= 0) || r.rate === '');
     if (bad) { setError('Har item ka naam, quantity aur rate bhariye.'); return; }
     if (receivedNum > total + 0.005) { setError('Received amount total se zyada nahi ho sakta.'); return; }
-    const seq = (allDirectSales || []).filter((b) => !isSaleInvoice(b)).reduce((m, b) => Math.max(m, Number(b.seq) || 0), 0) + 1;
+    const seq = (allDirectSales || []).filter((b) => !isSaleInvoice(b) && !isItcInvoice(b)).reduce((m, b) => Math.max(m, Number(b.seq) || 0), 0) + 1;
     const id = dsNewId('DS');
     const bill = {
       id,
@@ -6975,7 +7451,7 @@ function DsBillDetail({ bill, company, onBack, onSave, onDelete, onEdit }) {
   const pdf = async () => {
     setPdfBusy(true);
     setMsg('');
-    try { await (isSaleInvoice(bill) ? downloadSaleInvoicePdf(bill, company) : downloadDirectSaleBillPdf(bill, company)); } catch (e) { setMsg('PDF nahi ban paya. Internet check karke dobara try kariye.'); }
+    try { await (isSaleInvoice(bill) ? downloadSaleInvoicePdf(bill, company) : isItcInvoice(bill) ? downloadItcInvoicePdf(bill, company) : downloadDirectSaleBillPdf(bill, company)); } catch (e) { setMsg('PDF nahi ban paya. Internet check karke dobara try kariye.'); }
     setPdfBusy(false);
   };
 
@@ -6990,7 +7466,7 @@ function DsBillDetail({ bill, company, onBack, onSave, onDelete, onEdit }) {
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <DsStatusPill bill={bill} />
-            {isSaleInvoice(bill) && onEdit && <button onClick={onEdit} style={dsBtn('#fff', LEAF, `1px solid ${LEAF}`)}><Pencil size={14} /> Edit</button>}
+            {(isSaleInvoice(bill) || isItcInvoice(bill)) && onEdit && <button onClick={onEdit} style={dsBtn('#fff', LEAF, `1px solid ${LEAF}`)}><Pencil size={14} /> Edit</button>}
             <button disabled={pdfBusy} onClick={pdf} style={dsBtn(LEAF, '#fff')}><Download size={15} /> {pdfBusy ? 'Preparing…' : 'Download PDF'}</button>
           </div>
         </div>
@@ -6998,6 +7474,7 @@ function DsBillDetail({ bill, company, onBack, onSave, onDelete, onEdit }) {
           <p style={{ margin: 0, fontWeight: 800, fontSize: 14, color: INK }}>{bill.customer?.name}</p>
           {bill.customer?.phone && <p style={{ margin: '2px 0 0', fontSize: 12, color: MUTED }}>📞 {bill.customer.phone}</p>}
           {bill.customer?.address && <p style={{ margin: '2px 0 0', fontSize: 12, color: MUTED }}>{bill.customer.address}</p>}
+          {isItcInvoice(bill) && <ItcBillInfo bill={bill} />}
         </div>
         {isSaleInvoice(bill) ? <SiBillSummary bill={bill} narrow={narrow} /> : (<>
         <div style={{ overflowX: 'auto', marginTop: 12 }}>
@@ -7139,13 +7616,22 @@ function DirectSaleTab({ directSales, allDirectSales, savedCustomers = [], items
         {saveError && <p style={{ margin: '0 0 10px', fontSize: 13, fontWeight: 700, color: TOMATO }}>{saveError}</p>}
         <div style={{ ...dsCard, padding: 10, marginBottom: 12, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <span style={{ ...dsLabel, margin: 0 }}>Format</span>
-          {[{ key: 'bill', label: 'Normal Bill' }, { key: 'invoice', label: 'Sale Invoice (Lot / Weight)' }].map((f) => (
+          {[{ key: 'bill', label: 'Normal Bill' }, { key: 'invoice', label: 'Sale Invoice (Lot / Weight)' }, { key: 'itc', label: 'ITC Invoice' }].map((f) => (
             <button key={f.key} onClick={() => setBillFormat(f.key)} style={{ ...dsBtn(billFormat === f.key ? LEAF_DARK : '#fff', billFormat === f.key ? '#fff' : INK, `1px solid ${billFormat === f.key ? LEAF_DARK : LINE}`), padding: '7px 14px', borderRadius: 999, fontSize: 12 }}>{f.label}</button>
           ))}
         </div>
-        {billFormat === 'invoice'
+        {billFormat === 'itc' && <DsItcForm items={items} directSales={directSales} allDirectSales={allDirectSales} savedCustomers={savedCustomers} company={company} saving={saving} onCancel={() => setView('list')} onSave={(b) => doSave(b, true)} />}
+        {billFormat === 'itc' ? null : billFormat === 'invoice'
           ? <DsInvoiceForm items={items} directSales={directSales} allDirectSales={allDirectSales} savedCustomers={savedCustomers} saving={saving} onCancel={() => setView('list')} onSave={(b, others) => doSave(b, true, others)} />
           : <DsBillForm items={items} directSales={directSales} allDirectSales={allDirectSales} savedCustomers={savedCustomers} saving={saving} onCancel={() => setView('list')} onSave={(b) => doSave(b, true)} />}
+      </div>
+    );
+  }
+  if (view === 'edit' && openBill && isItcInvoice(openBill)) {
+    return (
+      <div>
+        {saveError && <p style={{ margin: '0 0 10px', fontSize: 13, fontWeight: 700, color: TOMATO }}>{saveError}</p>}
+        <DsItcForm key={openBill.id} editBill={openBill} items={items} directSales={directSales} allDirectSales={allDirectSales} savedCustomers={savedCustomers} company={company} saving={saving} onCancel={() => setView('bill')} onSave={(b) => doSave(b, false)} />
       </div>
     );
   }
