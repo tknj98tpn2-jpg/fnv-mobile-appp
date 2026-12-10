@@ -9,7 +9,7 @@ import {
   Menu, X, LayoutDashboard, Tag, Scissors, ClipboardList, ShoppingBag,
   PackageCheck, Truck, Truck as TruckIcon, Boxes, Users, Upload, FileSpreadsheet, AlertCircle,
   Trash2, Pencil, Plus, ChevronRight, ArrowLeft, Download, Store,
-  Search, Layers, IndianRupee, UserCheck, Wallet, RotateCcw, Award,
+  Search, Check, Layers, IndianRupee, UserCheck, Wallet, RotateCcw, Award,
 } from 'lucide-react';
 
 // ── Firebase — same project as the web admin panel, so data stays in sync ──
@@ -826,7 +826,7 @@ export default function FnvMobilePreview() {
   const resetStockCounts = (itemList, date) => {
     const b = writeBatch(db);
     itemList.forEach((it) => {
-      b.set(doc(db, 'stockCounts', `${it.id}__${date}`), { id: `${it.id}__${date}`, itemId: it.id, itemName: it.name, unit: it.uom, date, closingQty: 0, city: effectiveCity });
+      b.set(doc(db, 'stockCounts', `${it.id}__${date}`), { id: `${it.id}__${date}`, itemId: it.id, itemName: it.name, unit: it.uom, date, closingQty: 0, isReset: true, city: effectiveCity });
     });
     b.commit();
   };
@@ -4583,7 +4583,7 @@ function computeExpectedStock(itemName, date, stockCounts, purchases, dispatchLo
   return { expected, baselineQty, baselineDate, purchasedSince, consumedSince };
 }
 
-function StockCountRow({ item, existingCount, lastKnown, unit, expected, onSave }) {
+function StockCountRow({ item, existingCount, updated, lastKnown, unit, expected, onSave }) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState('');
 
@@ -4602,40 +4602,47 @@ function StockCountRow({ item, existingCount, lastKnown, unit, expected, onSave 
   };
 
   return (
-    <div style={{ borderTop: `1px solid ${LINE}`, padding: '10px 0' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-        <div style={{ fontWeight: 700, fontSize: 13 }}>{item.name}</div>
-        <div style={{ fontSize: 11, color: MUTED }}>{item.category}</div>
+    <div
+      id={`sc-row-${item.id}`}
+      style={{ border: `1px solid ${updated ? '#9DBF86' : LINE}`, background: updated ? '#EAF3DE' : '#fff', borderRadius: 12, padding: '14px 14px', marginBottom: 10, boxShadow: '0 1px 3px rgba(0,0,0,0.04)' }}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+        <div style={{ fontWeight: 800, fontSize: 16, color: INK }}>{item.name}</div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+          {updated && <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, background: LEAF, color: '#fff', fontSize: 10, fontWeight: 800, padding: '3px 8px', borderRadius: 999 }}><Check size={11} /> Updated</span>}
+          <span style={{ fontSize: 11, color: MUTED }}>{item.category}</span>
+        </div>
       </div>
-      <div style={{ fontSize: 11, color: MUTED, marginTop: 2 }}>
+      <div style={{ fontSize: 12, color: MUTED, marginTop: 4 }}>
         {lastKnown ? `Last known: ${lastKnown.closingQty} ${unit} (${lastKnown.date})` : 'Never counted'}
       </div>
       {editing ? (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 10 }}>
           <input
             type="number"
+            inputMode="decimal"
             placeholder="Remaining stock"
             value={value}
             onChange={(e) => setValue(e.target.value)}
             autoFocus
-            style={{ flex: 1, boxSizing: 'border-box', borderRadius: 6, border: `1px solid ${LEAF}`, fontSize: 13, padding: '7px 8px' }}
+            style={{ flex: 1, minWidth: 0, boxSizing: 'border-box', borderRadius: 8, border: `1.5px solid ${LEAF}`, fontSize: 16, padding: '10px 10px', background: '#fff' }}
           />
-          <span style={{ fontSize: 12, color: MUTED }}>{unit}</span>
-          <button onClick={save} disabled={value === ''} style={{ background: value === '' ? '#C9C2AE' : LEAF, color: '#fff', border: 'none', borderRadius: 6, padding: '7px 12px', fontSize: 12, fontWeight: 700, cursor: value === '' ? 'default' : 'pointer' }}>
+          <span style={{ fontSize: 13, color: MUTED }}>{unit}</span>
+          <button onClick={save} disabled={value === ''} style={{ background: value === '' ? '#C9C2AE' : LEAF, color: '#fff', border: 'none', borderRadius: 8, padding: '11px 16px', fontSize: 14, fontWeight: 700, cursor: value === '' ? 'default' : 'pointer' }}>
             Save
           </button>
-          <button onClick={cancelEdit} style={{ background: 'none', border: `1px solid ${LINE}`, borderRadius: 6, padding: '7px 10px', fontSize: 12, color: MUTED, cursor: 'pointer' }}>
+          <button onClick={cancelEdit} style={{ background: '#fff', border: `1px solid ${LINE}`, borderRadius: 8, padding: '10px 12px', fontSize: 14, color: MUTED, cursor: 'pointer' }}>
             ✕
           </button>
         </div>
       ) : (
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 6 }}>
-          <span style={{ fontWeight: 700, fontSize: 14, color: hasSaved ? INK : MUTED }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 10 }}>
+          <span style={{ fontWeight: 800, fontSize: 19, color: hasSaved ? INK : MUTED }}>
             {displayValue} {unit}
-            {!hasSaved && <span style={{ fontWeight: 400, fontSize: 11, color: MUTED }}> (expected)</span>}
+            {!hasSaved && <span style={{ fontWeight: 400, fontSize: 12, color: MUTED }}> (expected)</span>}
           </span>
-          <button onClick={startEdit} style={{ background: 'none', border: `1px solid ${LINE}`, borderRadius: 6, padding: '5px 9px', color: LEAF, cursor: 'pointer', display: 'flex', alignItems: 'center' }}>
-            <Pencil size={13} />
+          <button onClick={startEdit} aria-label="Edit stock" style={{ background: '#fff', border: `1px solid ${updated ? '#9DBF86' : LINE}`, borderRadius: 8, padding: '9px 13px', color: LEAF, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 5, fontSize: 13, fontWeight: 700 }}>
+            <Pencil size={15} /> Edit
           </button>
         </div>
       )}
@@ -4647,12 +4654,19 @@ function StockCountTab({ items, stockCounts, purchases, dispatchLog, onRecord, o
   const [date, setDate] = useState(todayLocalDate());
   const [categoryFilter, setCategoryFilter] = useState('ALL');
   const [search, setSearch] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
   const [confirmingReset, setConfirmingReset] = useState(false);
 
   const countsForDate = useMemo(() => {
     const map = {};
     stockCounts.filter((sc) => sc.date === date).forEach((sc) => { map[sc.itemId] = sc.closingQty; });
     return map;
+  }, [stockCounts, date]);
+  // Counted by hand for this date (not just zeroed by "Reset stock") → shown green.
+  const updatedForDate = useMemo(() => {
+    const set = new Set();
+    stockCounts.filter((sc) => sc.date === date && !sc.isReset).forEach((sc) => set.add(sc.itemId));
+    return set;
   }, [stockCounts, date]);
 
   const latestCountByItem = useMemo(() => {
@@ -4665,11 +4679,15 @@ function StockCountTab({ items, stockCounts, purchases, dispatchLog, onRecord, o
   // Only raw material (what gets purchased) is counted — cut items are made
   // from it, so e.g. Drumstick shows here but Drumstick Cut does not.
   const rawItems = useMemo(() => items.filter((it) => it.category !== 'CUT'), [items]);
-  const filteredItems = rawItems
-    .filter((it) => categoryFilter === 'ALL' || it.category === categoryFilter)
-    .filter((it) => !search.trim() || it.name.toLowerCase().includes(search.trim().toLowerCase()));
+  // Every typed word must appear in the name, in any order ("drum stick" finds "Drumstick").
+  const words = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const matches = (it) => { const n = String(it.name || '').toLowerCase(); const nn = n.replace(/\s+/g, ''); return words.every((w) => n.includes(w) || nn.includes(w)); };
+  const inCategory = rawItems.filter((it) => categoryFilter === 'ALL' || it.category === categoryFilter);
+  const filteredItems = inCategory.filter((it) => !words.length || matches(it));
+  const suggestions = words.length ? [...filteredItems].sort((a, b) => String(a.name).localeCompare(String(b.name), 'en', { sensitivity: 'base' })).slice(0, 8) : [];
+  const pickSuggestion = (it) => { setSearch(it.name); setSearchOpen(false); };
 
-  const countedToday = filteredItems.filter((it) => countsForDate[it.id] !== undefined).length;
+  const countedToday = filteredItems.filter((it) => updatedForDate.has(it.id)).length;
 
   // A–Z by name, within whichever category is picked.
   const sortedItems = [...filteredItems].sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'en', { sensitivity: 'base', numeric: true }));
@@ -4685,8 +4703,40 @@ function StockCountTab({ items, stockCounts, purchases, dispatchLog, onRecord, o
         <div style={{ display: 'flex', flexWrap: 'wrap', marginBottom: 8 }}>
           {PURCHASE_CATEGORY_OPTIONS.map((c) => <Chip key={c} label={c === 'ALL' ? 'All' : c} active={categoryFilter === c} onClick={() => setCategoryFilter(c)} />)}
         </div>
-        <Field placeholder="Search items..." value={search} onChange={(e) => setSearch(e.target.value)} style={{ marginBottom: 0 }} />
-        <div style={{ fontSize: 11, color: MUTED, marginTop: 8 }}>{countedToday} / {filteredItems.length} counted for {date}</div>
+        <div style={{ position: 'relative' }}>
+          <div style={{ position: 'relative' }}>
+            <Search size={15} color={MUTED} style={{ position: 'absolute', left: 11, top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }} />
+            <input
+              placeholder="Item ka naam likhiye..."
+              value={search}
+              onChange={(e) => { setSearch(e.target.value); setSearchOpen(true); }}
+              onFocus={() => setSearchOpen(true)}
+              onBlur={() => setTimeout(() => setSearchOpen(false), 150)}
+              style={{ width: '100%', boxSizing: 'border-box', border: `1px solid ${searchOpen && suggestions.length ? LEAF : LINE}`, borderRadius: 8, padding: '11px 36px 11px 34px', fontSize: 15, background: '#fff', color: INK, fontFamily: 'inherit' }}
+            />
+            {search && (
+              <button onMouseDown={(e) => e.preventDefault()} onClick={() => { setSearch(''); setSearchOpen(false); }} aria-label="Clear search" style={{ position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', color: MUTED, cursor: 'pointer', padding: 6, display: 'flex' }}>
+                <X size={16} />
+              </button>
+            )}
+          </div>
+          {searchOpen && suggestions.length > 0 && !(suggestions.length === 1 && suggestions[0].name === search) && (
+            <div style={{ position: 'absolute', left: 0, right: 0, top: '100%', marginTop: 4, background: '#fff', border: `1px solid ${LINE}`, borderRadius: 10, boxShadow: '0 6px 18px rgba(0,0,0,0.14)', zIndex: 99, maxHeight: 300, overflowY: 'auto' }}>
+              {suggestions.map((it) => (
+                <div
+                  key={it.id}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => pickSuggestion(it)}
+                  style={{ padding: '12px 12px', cursor: 'pointer', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, borderBottom: `1px solid ${LINE}`, background: updatedForDate.has(it.id) ? '#EAF3DE' : '#fff' }}
+                >
+                  <span style={{ fontWeight: 700, fontSize: 14, color: INK }}>{it.name}</span>
+                  <span style={{ fontSize: 11, color: MUTED, flexShrink: 0 }}>{it.category} · {it.uom}{updatedForDate.has(it.id) ? ' · ✓' : ''}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+        <div style={{ fontSize: 12, color: MUTED, marginTop: 8 }}><b style={{ color: LEAF }}>{countedToday}</b> / {filteredItems.length} updated for {date}</div>
       </Card>
 
       <button
@@ -4713,7 +4763,7 @@ function StockCountTab({ items, stockCounts, purchases, dispatchLog, onRecord, o
         </Card>
       )}
 
-      <Card>
+      <div>
         {sortedItems.map((it) => {
           const { expected } = computeExpectedStock(it.name, date, stockCounts, purchases, dispatchLog);
           return (
@@ -4722,14 +4772,15 @@ function StockCountTab({ items, stockCounts, purchases, dispatchLog, onRecord, o
               item={it}
               unit={it.uom}
               existingCount={countsForDate[it.id]}
+              updated={updatedForDate.has(it.id)}
               lastKnown={latestCountByItem[it.id]}
               expected={expected}
               onSave={(val) => onRecord(it.id, it.name, it.uom, date, val)}
             />
           );
         })}
-        {filteredItems.length === 0 && <div style={hint}>No items match this filter.</div>}
-      </Card>
+        {filteredItems.length === 0 && <Card><div style={hint}>Is search / category mein koi item nahi mila.</div></Card>}
+      </div>
     </div>
   );
 }
