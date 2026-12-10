@@ -4662,17 +4662,17 @@ function StockCountTab({ items, stockCounts, purchases, dispatchLog, onRecord, o
   }, [stockCounts]);
 
 
-  const filteredItems = items
+  // Only raw material (what gets purchased) is counted — cut items are made
+  // from it, so e.g. Drumstick shows here but Drumstick Cut does not.
+  const rawItems = useMemo(() => items.filter((it) => it.category !== 'CUT'), [items]);
+  const filteredItems = rawItems
     .filter((it) => categoryFilter === 'ALL' || it.category === categoryFilter)
     .filter((it) => !search.trim() || it.name.toLowerCase().includes(search.trim().toLowerCase()));
 
   const countedToday = filteredItems.filter((it) => countsForDate[it.id] !== undefined).length;
 
-  // Items already counted for this date sink to the bottom; uncounted ones stay on top.
-  const sortedItems = [
-    ...filteredItems.filter((it) => countsForDate[it.id] === undefined),
-    ...filteredItems.filter((it) => countsForDate[it.id] !== undefined),
-  ];
+  // A–Z by name, within whichever category is picked.
+  const sortedItems = [...filteredItems].sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'en', { sensitivity: 'base', numeric: true }));
 
   return (
     <div style={{ padding: 16 }}>
@@ -4683,7 +4683,7 @@ function StockCountTab({ items, stockCounts, purchases, dispatchLog, onRecord, o
         <Field type="date" value={date} onChange={(e) => setDate(e.target.value)} />
         <div style={smallLabel}>CATEGORY</div>
         <div style={{ display: 'flex', flexWrap: 'wrap', marginBottom: 8 }}>
-          {['ALL', ...CATEGORY_OPTIONS].map((c) => <Chip key={c} label={c === 'ALL' ? 'All' : c} active={categoryFilter === c} onClick={() => setCategoryFilter(c)} />)}
+          {PURCHASE_CATEGORY_OPTIONS.map((c) => <Chip key={c} label={c === 'ALL' ? 'All' : c} active={categoryFilter === c} onClick={() => setCategoryFilter(c)} />)}
         </div>
         <Field placeholder="Search items..." value={search} onChange={(e) => setSearch(e.target.value)} style={{ marginBottom: 0 }} />
         <div style={{ fontSize: 11, color: MUTED, marginTop: 8 }}>{countedToday} / {filteredItems.length} counted for {date}</div>
@@ -4699,14 +4699,14 @@ function StockCountTab({ items, stockCounts, purchases, dispatchLog, onRecord, o
         <Card style={{ border: `1px solid ${TOMATO}`, background: '#FCF1EC', marginBottom: 12 }}>
           <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 6 }}>Reset stock for {date}?</div>
           <div style={{ fontSize: 11, color: MUTED, marginBottom: 10, lineHeight: 1.5 }}>
-            This sets <strong>every item's</strong> remaining stock to 0 for this date — not just the {filteredItems.length} shown by your filters. "Remaining stock" from the day after builds up fresh from 0 instead of whatever it expected before. Use this to wipe a bad count, not routinely.
+            This sets <strong>every raw item's</strong> remaining stock to 0 for this date — not just the {filteredItems.length} shown by your filters. "Remaining stock" from the day after builds up fresh from 0 instead of whatever it expected before. Use this to wipe a bad count, not routinely.
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
             <button
-              onClick={() => { onReset(items, date); setConfirmingReset(false); }}
+              onClick={() => { onReset(rawItems, date); setConfirmingReset(false); }}
               style={{ flex: 1, background: TOMATO, color: '#fff', border: 'none', borderRadius: 8, padding: '9px 0', fontSize: 12, fontWeight: 700 }}
             >
-              Reset all {items.length}
+              Reset all {rawItems.length}
             </button>
             <button onClick={() => setConfirmingReset(false)} style={{ flex: 1, background: '#fff', color: INK, border: `1px solid ${LINE}`, borderRadius: 8, padding: '9px 0', fontSize: 12, fontWeight: 700 }}>Cancel</button>
           </div>
