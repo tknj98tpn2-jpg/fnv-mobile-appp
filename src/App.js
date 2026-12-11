@@ -4011,6 +4011,211 @@ function OrdersListCard({ orders, indentBatches, onDeleteOrders }) {
 // CUT is intentionally not listed: processed (CUT) items are never bought directly — only their raw ingredients are.
 const PURCHASE_CATEGORY_OPTIONS = ['ALL', 'FRUITS', 'VEGETABLES', 'FLOWER', 'EXOTIC', 'GRAINS'];
 
+// ── Purchase item page: selling prices from the latest PO ──
+// The articles an item is sold as on Blinkit / Flipkart (its own channel codes,
+// plus the cut items whose recipe uses it), each with the price from the most
+// recently uploaded PO that carries that article.
+const PO_PLATFORM_STYLE = {
+  Blinkit: { bg: '#FFF4C2', fg: '#7A5B00' },
+  Flipkart: { bg: '#E3EEFF', fg: '#1F4FA8' },
+};
+const poReportTime = (report) => {
+  const m = String(report?.id || '').match(/^PO-([0-9A-Z]+)$/i);
+  const t = m ? parseInt(m[1].toLowerCase(), 36) : 0;
+  return t > 1500000000000 && t < 4100000000000 ? t : 0; // ms timestamp, else unknown
+};
+const packLabel = (size, unit) => (size ? `${size} ${unit || ''}`.trim() : '');
+const packInKg = (size, unit) => {
+  const n = Number(size) || 0;
+  const u = String(unit || '').toLowerCase();
+  if (!n) return 0;
+  if (u === 'kg' || u === 'kgs') return n;
+  if (u === 'g' || u === 'gm' || u === 'gms' || u === 'gram' || u === 'grams') return n / 1000;
+  return 0;
+};
+
+function itemSellingArticles(item, { items, recipes, orders, indentBatches }) {
+  if (!item) return [];
+  // The item itself, plus anything cut / processed from it.
+  const sources = [{ it: item, via: '' }];
+  (recipes || []).forEach((r) => {
+    if (!(r.ingredients || []).some((ing) => ing.itemId === item.id)) return;
+    const out = (items || []).find((x) => x.id === r.outputItemId);
+    if (out && !sources.some((s) => s.it.id === out.id)) sources.push({ it: out, via: out.name });
+  });
+
+  // Latest PO price for every platform + code seen in any uploaded PO.
+  const batchDate = {};
+  (orders || []).forEach((o) => { if (o.batchId && o.fulfilmentDate && !batchDate[o.batchId]) batchDate[o.batchId] = o.fulfilmentDate; });
+  const poIndex = {};
+  (indentBatches || []).forEach((b) => {
+    const reports = b.poReports && b.poReports.length ? b.poReports : (b.poRows && b.poRows.length ? [{ id: 'legacy', rows: b.poRows }] : []);
+    const fallback = Date.parse(batchDate[b.id] || b.purchaseDate || '') || 0;
+    reports.forEach((rep) => {
+      const at = poReportTime(rep) || fallback;
+      (rep.rows || []).forEach((row) => {
+        const code = String(row.code || '').trim().toLowerCase();
+        if (!code || !(Number(row.price) > 0)) return;
+        const key = `${b.platform}|${code}`;
+        if (!poIndex[key] || at >= poIndex[key].at) {
+          poIndex[key] = { price: Number(row.price), name: row.name || '', poNumber: rep.poNumber || '', at, date: at ? new Date(at).toISOString().slice(0, 10) : (batchDate[b.id] || '') };
+        }
+      });
+    });
+  });
+
+  const byKey = {};
+  const add = (src, platform, codes, extra) => {
+    const clean = codes.map((c) => String(c || '').trim()).filter(Boolean);
+    if (!platform || !clean.length) return;
+    const key = `${src.it.id}|${platform}|${clean[0].toLowerCase()}`;
+    const cur = byKey[key] || { key, platform, itemName: src.it.name, via: src.via, codes: [], name: '', pack: '', packKg: 0 };
+    clean.forEach((c) => { if (!cur.codes.some((x) => x.toLowerCase() === c.toLowerCase())) cur.codes.push(c); });
+    if (extra.name && !cur.name) cur.name = extra.name;
+    if (extra.pack && !cur.pack) { cur.pack = extra.pack; cur.packKg = extra.packKg; }
+    byKey[key] = cur;
+  };
+  sources.forEach((src) => {
+    (src.it.aliases || []).forEach((a) => add(src, a.channel, [a.ean, a.code, a.altCode], { pack: packLabel(a.packSize, a.packUnit), packKg: packInKg(a.packSize, a.packUnit) }));
+    (orders || []).forEach((o) => {
+      const id = o.itemId || resolveItemIdByChannelCode(items || [], o.platform, o.rawEan, o.rawCode);
+      if (id === src.it.id) add(src, o.platform, [o.rawEan, o.rawCode], { name: o.rawName || '' });
+    });
+  });
+
+  return Object.values(byKey).map((a) => {
+    let po = null;
+    a.codes.forEach((c) => {
+      const hit = poIndex[`${a.platform}|${c.toLowerCase()}`];
+      if (hit && (!po || hit.at > po.at)) po = hit;
+    });
+    return { ...a, po, name: a.name || po?.name || `${a.itemName}${a.pack ? ` ${a.pack}` : ''}` };
+  }).sort((x, y) => (y.po ? 1 : 0) - (x.po ? 1 : 0) || (x.via ? 1 : 0) - (y.via ? 1 : 0) || String(x.platform).localeCompare(String(y.platform)) || String(x.name).localeCompare(String(y.name)));
+}
+
+function PurchaseItemPricePage({ item, needed, stock, buffer, toBuy, unit, purchases, itemPrices, items, recipes, orders, indentBatches, onSaveItemUnitPrice, onBack }) {
+  const [priceInput, setPriceInput] = useState('');
+  const [saved, setSaved] = useState(false);
+  const [showCalc, setShowCalc] = useState(false);
+  const articles = useMemo(() => itemSellingArticles(item, { items, recipes, orders, indentBatches }), [item, items, recipes, orders, indentBatches]);
+  const history = (itemPrices || []).filter((r) => r.itemId === item?.id).slice().sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+  const latest = buildLatestUnitPriceByItem([...purchases, ...itemPricesAsPurchases(itemPrices)]);
+  const cur = pickPriceInfo(latest, item?.id, item?.name);
+  const entered = Number(priceInput);
+  const canSave = entered > 0;
+  const save = () => {
+    if (!canSave) return;
+    onSaveItemUnitPrice({ itemId: item.id, itemName: item.name, unit, unitPrice: Math.round(entered * 100) / 100 });
+    setPriceInput('');
+    setSaved(true);
+    setTimeout(() => setSaved(false), 3000);
+  };
+  const money = (n) => `₹${(Math.round(Number(n) * 100) / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+  const fmtDate = (d) => { const m = String(d || '').match(/^(\d{4})-(\d{2})-(\d{2})/); return m ? `${m[3]}/${m[2]}` : ''; };
+  const stat = (label, value, color, bg) => (
+    <div style={{ flex: 1, minWidth: 0, background: bg || BG, borderRadius: 10, padding: '8px 6px', textAlign: 'center' }}>
+      <div style={{ fontSize: 10, fontWeight: 700, color: color || MUTED, letterSpacing: 0.3 }}>{label}</div>
+      <div style={{ fontSize: 17, fontWeight: 800, color: color || INK, marginTop: 1 }}>{value}</div>
+    </div>
+  );
+  const sectionHead = (text, right) => (
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 10 }}>
+      <div style={{ fontWeight: 800, fontSize: 14, color: INK }}>{text}</div>
+      {right}
+    </div>
+  );
+  const priced = articles.filter((a) => a.po);
+
+  return (
+    <div style={{ padding: 16 }}>
+      <button onClick={onBack} style={{ display: 'flex', alignItems: 'center', gap: 6, background: 'none', border: 'none', color: LEAF, fontWeight: 700, fontSize: 13, cursor: 'pointer', marginBottom: 12, padding: 0 }}>
+        <ArrowLeft size={15} /> Back to items
+      </button>
+
+      <Card style={{ marginBottom: 12 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+          <div style={{ fontWeight: 800, fontSize: 19, color: INK, lineHeight: 1.2 }}>{item?.name}</div>
+          <span style={{ flexShrink: 0, fontSize: 10, fontWeight: 700, color: MUTED, border: `1px solid ${LINE}`, borderRadius: 999, padding: '3px 8px' }}>{item?.category}</span>
+        </div>
+        <div style={{ display: 'flex', gap: 6, marginTop: 12 }}>
+          {stat('NEEDED', needed)}
+          {stat('STOCK', stock)}
+          {buffer > 0 && stat('BUFFER', buffer)}
+          {stat(`TO BUY (${unit || ''})`, toBuy, TOMATO, '#FBEAE3')}
+        </div>
+      </Card>
+
+      <Card style={{ marginBottom: 12 }}>
+        {sectionHead('Selling price', <span style={{ fontSize: 11, color: MUTED }}>latest PO se</span>)}
+        {articles.length === 0 && <div style={{ fontSize: 12, color: MUTED }}>Is item ka koi Blinkit / Flipkart article code nahi mila.</div>}
+        {articles.length > 0 && priced.length === 0 && <div style={{ fontSize: 12, color: MUTED, marginBottom: 8 }}>Kisi uploaded PO mein in articles ka price nahi mila.</div>}
+        {articles.map((a) => {
+          const ps = PO_PLATFORM_STYLE[a.platform] || { bg: BG, fg: INK };
+          const perKg = a.po && a.packKg ? a.po.price / a.packKg : 0;
+          return (
+            <div key={a.key} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, padding: '10px 0', borderTop: `1px solid ${LINE}` }}>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span style={{ background: ps.bg, color: ps.fg, fontSize: 10, fontWeight: 800, padding: '2px 7px', borderRadius: 999 }}>{a.platform}</span>
+                  {a.via && <span style={{ fontSize: 10, fontWeight: 700, color: LEAF }}>Cut</span>}
+                </div>
+                <div style={{ fontSize: 13, fontWeight: 700, color: INK, marginTop: 3, lineHeight: 1.3 }}>{a.name}</div>
+                <div style={{ fontSize: 11, color: MUTED, marginTop: 2 }}>{[a.codes[0], a.pack].filter(Boolean).join(' · ')}</div>
+              </div>
+              <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                {a.po ? (
+                  <>
+                    <div style={{ fontSize: 17, fontWeight: 800, color: LEAF_DARK }}>{money(a.po.price)}</div>
+                    {perKg > 0 && <div style={{ fontSize: 11, color: MUTED }}>≈ {money(perKg)}/kg</div>}
+                    <div style={{ fontSize: 10, color: MUTED }}>{[a.po.poNumber && `PO ${a.po.poNumber}`, fmtDate(a.po.date)].filter(Boolean).join(' · ')}</div>
+                  </>
+                ) : <div style={{ fontSize: 12, color: MUTED }}>—</div>}
+              </div>
+            </div>
+          );
+        })}
+      </Card>
+
+      <Card>
+        {sectionHead('Purchase price', <span style={{ fontSize: 11, color: MUTED }}>1 {unit || 'unit'}</span>)}
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: BG, borderRadius: 10, padding: '10px 12px', marginBottom: 10 }}>
+          <span style={{ fontSize: 12, color: MUTED }}>Current{cur ? ` · ${cur.src === 'unitprice' ? 'unit price' : 'last purchase'}` : ''}</span>
+          <span style={{ fontWeight: 800, fontSize: 18, color: INK }}>{cur ? `${money(cur.unitPrice)}/${unit}` : 'Not set'}</span>
+        </div>
+        {saved && <div style={{ background: '#EAF3DE', color: LEAF_DARK, borderRadius: 8, padding: '8px 12px', fontSize: 12, fontWeight: 700, marginBottom: 10 }}>✓ Price updated</div>}
+        <div style={{ display: 'flex', gap: 8 }}>
+          <input
+            type="number"
+            inputMode="decimal"
+            placeholder={`New price / ${unit || 'unit'}`}
+            value={priceInput}
+            onChange={(e) => setPriceInput(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') save(); }}
+            style={{ flex: 1, minWidth: 0, boxSizing: 'border-box', border: `1.5px solid ${canSave ? LEAF : LINE}`, borderRadius: 10, padding: '12px', fontSize: 17, fontWeight: 700, color: INK, background: '#fff', fontFamily: 'inherit' }}
+          />
+          <button onClick={save} disabled={!canSave} style={{ background: canSave ? LEAF : '#C9C2AE', color: '#fff', border: 'none', borderRadius: 10, padding: '0 18px', fontSize: 14, fontWeight: 800, cursor: canSave ? 'pointer' : 'default' }}>Update</button>
+        </div>
+        <div style={{ fontSize: 11, color: MUTED, marginTop: 8, lineHeight: 1.5 }}>Save karte hi is item ke saare articles (aur cut items) ka base price badal jayega.</div>
+        <button onClick={() => setShowCalc(!showCalc)} style={{ display: 'flex', alignItems: 'center', gap: 6, background: 'none', border: 'none', color: LEAF, fontWeight: 700, fontSize: 12, cursor: 'pointer', padding: 0, marginTop: 10 }}>
+          <ChevronRight size={14} style={{ transform: showCalc ? 'rotate(90deg)' : 'none' }} /> Calculator
+        </button>
+        {showCalc && <UnitPriceCalculator onUse={(v) => { setPriceInput(String(v)); setShowCalc(false); }} />}
+        {history.length > 0 && (
+          <div style={{ marginTop: 12 }}>
+            <div style={{ fontSize: 10, fontWeight: 700, color: MUTED, letterSpacing: 0.3, marginBottom: 2 }}>RECENT</div>
+            {history.slice(0, 3).map((r) => (
+              <div key={r.id} style={{ display: 'flex', justifyContent: 'space-between', borderTop: `1px solid ${LINE}`, padding: '6px 0', fontSize: 12 }}>
+                <span style={{ color: MUTED }}>{fmtDate(r.at || r.date)} {String(r.at || '').slice(11, 16)}{r.by ? ` · ${r.by}` : ''}</span>
+                <span style={{ fontWeight: 700, color: INK }}>{money(r.unitPrice)}/{r.unit || unit}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+    </div>
+  );
+}
+
 function PurchasesTab({ purchases, itemPrices, onSaveItemUnitPrice, orders, items, allItems, recipes, vendors, vendorLedger, stockCounts, onSavePlacedOrder, indentBatches, onDeleteOldPurchases, onResetPurchaseNeeds, onRestoreExcluded, orderPlacedMap, onSetOrderPlaced, onClearOrderPlaced }) {
   const [categoryFilter, setCategoryFilter] = usePersistedState('fnv_purchase_category', 'ALL');
   const [vendorFilterId, setVendorFilterId] = usePersistedState('fnv_purchase_vendor', '');
@@ -4043,14 +4248,7 @@ function PurchasesTab({ purchases, itemPrices, onSaveItemUnitPrice, orders, item
   const toggleSelectItem = (id) => setSelectedItemIds((p) => p.includes(id) ? p.filter((x) => x !== id) : [...p, id]);
   const exitSelectMode = () => { setSelectMode(false); setSelectedItemIds([]); };
 
-  // Unit price form state (the amber page only edits the price of 1 unit)
-  const [unitPriceInput, setUnitPriceInput] = useState('');
-  const [unitPriceSaved, setUnitPriceSaved] = useState(false);
-  const openItem = (id) => {
-    setSelectedItemId(id);
-    setUnitPriceInput('');
-    setUnitPriceSaved(false);
-  };
+  const openItem = (id) => setSelectedItemId(id);
 
   // Output items (Cut & Process finished products) never get purchased
   // directly — their recipe's raw ingredients do. Demand for an output
@@ -4225,88 +4423,22 @@ function PurchasesTab({ purchases, itemPrices, onSaveItemUnitPrice, orders, item
     const buffer = Number(it?.buffer) || 0;
     const toBuy = Math.max(0, Math.round((needed + buffer - stock) * 100) / 100);
     return (
-      <div style={{ padding: 16 }}>
-        <button onClick={() => setSelectedItemId(null)} style={{ display: 'flex', alignItems: 'center', gap: 6, background: 'none', border: 'none', color: LEAF, fontWeight: 700, fontSize: 13, cursor: 'pointer', marginBottom: 12, padding: 0 }}>
-          <ArrowLeft size={15} /> Back to items
-        </button>
-        <Card>
-          <div style={{ fontWeight: 800, fontSize: 16 }}>{it?.name}</div>
-          <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>{it?.category} · {it?.id}</div>
-          <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-            <div style={{ flex: 1, border: `1px solid ${LINE}`, borderRadius: 8, padding: '8px 10px' }}>
-              <div style={{ fontSize: 10, color: MUTED, fontWeight: 700 }}>NEEDED</div>
-              <div style={{ fontSize: 14, fontWeight: 800, color: INK }}>{needed}</div>
-              <div style={{ fontSize: 10, color: MUTED, marginTop: 1 }}>{unit}</div>
-            </div>
-            <div style={{ flex: 1, border: `1px solid ${LINE}`, borderRadius: 8, padding: '8px 10px' }}>
-              <div style={{ fontSize: 10, color: MUTED, fontWeight: 700 }}>STOCK</div>
-              <div style={{ fontSize: 14, fontWeight: 800, color: INK }}>{stock}</div>
-              <div style={{ fontSize: 10, color: MUTED, marginTop: 1 }}>{unit}</div>
-            </div>
-            {buffer > 0 && (
-              <div style={{ flex: 1, border: `1px solid ${LINE}`, borderRadius: 8, padding: '8px 10px' }}>
-                <div style={{ fontSize: 10, color: MUTED, fontWeight: 700 }}>BUFFER</div>
-                <div style={{ fontSize: 14, fontWeight: 800, color: INK }}>{buffer}</div>
-                <div style={{ fontSize: 10, color: MUTED, marginTop: 1 }}>{unit}</div>
-              </div>
-            )}
-            <div style={{ flex: 1, border: `1px solid ${TOMATO}`, background: '#FBEAE3', borderRadius: 8, padding: '8px 10px' }}>
-              <div style={{ fontSize: 10, color: TOMATO, fontWeight: 700 }}>TO BUY</div>
-              <div style={{ fontSize: 14, fontWeight: 800, color: TOMATO }}>{toBuy}</div>
-              <div style={{ fontSize: 10, color: TOMATO, marginTop: 1 }}>{unit}</div>
-            </div>
-          </div>
-          {(() => {
-            const itemHistory = (itemPrices || []).filter((r) => r.itemId === it?.id).slice().sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
-            const latest = buildLatestUnitPriceByItem([...purchases, ...itemPricesAsPurchases(itemPrices)]);
-            const cur = pickPriceInfo(latest, it?.id, it?.name);
-            const entered = Number(unitPriceInput);
-            const canSave = entered > 0;
-            const save = () => {
-              if (!canSave) return;
-              onSaveItemUnitPrice({ itemId: it.id, itemName: it.name, unit, unitPrice: Math.round(entered * 100) / 100 });
-              setUnitPriceInput('');
-              setUnitPriceSaved(true);
-              setTimeout(() => setUnitPriceSaved(false), 3000);
-            };
-            return (
-              <div style={{ marginTop: 16, borderTop: `1px solid ${LINE}`, paddingTop: 14 }}>
-                <div style={{ fontWeight: 700, fontSize: 13, color: INK, marginBottom: 2 }}>Unit price</div>
-                <div style={{ ...hint, marginBottom: 10 }}>1 {unit} ka price daalein. Save karte hi is item se mapped har article ka base price (aur cut items me recipe ke hisaab se) badal jaega. Packaging, labour, transportation, grading % aur margin wahi rahenge.</div>
-
-                {unitPriceSaved && (
-                  <div style={{ background: '#EAF3DE', color: LEAF_DARK, borderRadius: 8, padding: '9px 12px', fontSize: 12, fontWeight: 700, marginBottom: 10 }}>
-                    ✓ Unit price updated
-                  </div>
-                )}
-
-                <div style={{ background: BG, borderRadius: 8, padding: '8px 12px', marginBottom: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontSize: 12, color: MUTED }}>Current price{cur ? ` (${cur.src === 'unitprice' ? 'unit price' : 'last purchase'})` : ''}</span>
-                  <span style={{ fontWeight: 800, fontSize: 14, color: INK }}>{cur ? `₹${Math.round(cur.unitPrice * 100) / 100} / ${unit}` : 'Not set'}</span>
-                </div>
-
-                <div style={smallLabel}>PRICE OF 1 {String(unit || 'unit').toUpperCase()} (₹)</div>
-                <Field placeholder="e.g. 12.50" type="number" value={unitPriceInput} onChange={(e) => setUnitPriceInput(e.target.value)} style={{ fontWeight: 700, fontSize: 16 }} />
-                <PrimaryBtn onClick={save} disabled={!canSave}>Update unit price</PrimaryBtn>
-
-                <UnitPriceCalculator onUse={(v) => setUnitPriceInput(String(v))} />
-
-                {itemHistory.length > 0 && (
-                  <div style={{ marginTop: 14 }}>
-                    <div style={smallLabel}>RECENT UNIT PRICES</div>
-                    {itemHistory.slice(0, 5).map((r) => (
-                      <div key={r.id} style={{ display: 'flex', justifyContent: 'space-between', borderTop: `1px solid ${LINE}`, padding: '6px 0', fontSize: 12 }}>
-                        <span style={{ color: MUTED }}>{String(r.at || r.date || '').replace('T', ' ').slice(0, 16)}{r.by ? ` · ${r.by}` : ''}</span>
-                        <span style={{ fontWeight: 700 }}>₹{r.unitPrice} / {r.unit || unit}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            );
-          })()}
-        </Card>
-      </div>
+      <PurchaseItemPricePage
+        item={it}
+        needed={needed}
+        stock={stock}
+        buffer={buffer}
+        toBuy={toBuy}
+        unit={unit}
+        purchases={purchases}
+        itemPrices={itemPrices}
+        items={allItems && allItems.length ? allItems : items}
+        recipes={recipes}
+        orders={orders}
+        indentBatches={indentBatches}
+        onSaveItemUnitPrice={onSaveItemUnitPrice}
+        onBack={() => setSelectedItemId(null)}
+      />
     );
   }
 
