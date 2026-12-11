@@ -1113,7 +1113,7 @@ export default function FnvMobilePreview() {
               onResetOldOrders={resetOldOrders}
             />
           )}
-          {tab === 'purchase' && <PurchasesTab purchases={cityPurchases} orders={cityOrders} items={cityItems} allItems={items} recipes={recipes} vendors={cityVendors} vendorLedger={cityVendorLedger} stockCounts={cityStockCounts} itemPrices={cityItemPrices} onSaveItemUnitPrice={saveItemUnitPrice} onSavePlacedOrder={savePlacedOrder} indentBatches={cityIndentBatches} onDeleteOldPurchases={removePurchasesByIds} onResetPurchaseNeeds={excludeOldOrdersFromPurchase} onRestoreExcluded={restoreExcludedOrders} orderPlacedMap={Object.fromEntries(Object.entries(purchaseOrderPlaced).filter(([, v]) => v && v.day === todayLocalDate() && (v.cycle || '') === purchaseCycleSig))} onSetOrderPlaced={setPurchaseOrderPlacedFor} onClearOrderPlaced={clearPurchaseOrderPlaced} />}
+          {tab === 'purchase' && <PurchasesTab grnReports={cityGrnReports} purchases={cityPurchases} orders={cityOrders} items={cityItems} allItems={items} recipes={recipes} vendors={cityVendors} vendorLedger={cityVendorLedger} stockCounts={cityStockCounts} itemPrices={cityItemPrices} onSaveItemUnitPrice={saveItemUnitPrice} onSavePlacedOrder={savePlacedOrder} indentBatches={cityIndentBatches} onDeleteOldPurchases={removePurchasesByIds} onResetPurchaseNeeds={excludeOldOrdersFromPurchase} onRestoreExcluded={restoreExcludedOrders} orderPlacedMap={Object.fromEntries(Object.entries(purchaseOrderPlaced).filter(([, v]) => v && v.day === todayLocalDate() && (v.cycle || '') === purchaseCycleSig))} onSetOrderPlaced={setPurchaseOrderPlacedFor} onClearOrderPlaced={clearPurchaseOrderPlaced} />}
           {tab === 'grading' && (
             <GradingTabMobile
               items={cityItems}
@@ -4034,7 +4034,7 @@ const packInKg = (size, unit) => {
   return 0;
 };
 
-function itemSellingArticles(item, { items, recipes, orders, indentBatches }) {
+function itemSellingArticles(item, { items, recipes, orders, indentBatches, grnReports }) {
   if (!item) return [];
   // The item itself, plus anything cut / processed from it.
   const sources = [{ it: item, via: '' }];
@@ -4064,6 +4064,19 @@ function itemSellingArticles(item, { items, recipes, orders, indentBatches }) {
     });
   });
 
+  // Blinkit's newer PO schedule carries no prices, so its GRN (price per unit
+  // paid on receipt) is the next-best source for the latest selling price.
+  const grnIndex = {};
+  (grnReports || []).forEach((g) => {
+    const at = Date.parse(g.date || g.uploadedAt || '') || 0;
+    (g.rows || []).forEach((row) => {
+      const code = String(row.code || '').trim().toLowerCase();
+      if (!code || !(Number(row.price) > 0)) return;
+      const key = `${g.channel}|${code}`;
+      if (!grnIndex[key] || at >= grnIndex[key].at) grnIndex[key] = { price: Number(row.price), name: row.name || '', poNumber: '', at, date: g.date || g.uploadedAt || '', src: 'GRN' };
+    });
+  });
+
   const byKey = {};
   const add = (src, platform, codes, extra) => {
     const clean = codes.map((c) => String(c || '').trim()).filter(Boolean);
@@ -4090,15 +4103,21 @@ function itemSellingArticles(item, { items, recipes, orders, indentBatches }) {
       const hit = poIndex[`${a.platform}|${c.toLowerCase()}`];
       if (hit && (!po || hit.at > po.at)) po = hit;
     });
+    if (!po) {
+      a.codes.forEach((c) => {
+        const hit = grnIndex[`${a.platform}|${c.toLowerCase()}`];
+        if (hit && (!po || hit.at > po.at)) po = hit;
+      });
+    }
     return { ...a, po, name: a.name || po?.name || `${a.itemName}${a.pack ? ` ${a.pack}` : ''}` };
   }).sort((x, y) => (y.po ? 1 : 0) - (x.po ? 1 : 0) || (x.via ? 1 : 0) - (y.via ? 1 : 0) || String(x.platform).localeCompare(String(y.platform)) || String(x.name).localeCompare(String(y.name)));
 }
 
-function PurchaseItemPricePage({ item, needed, stock, buffer, toBuy, unit, purchases, itemPrices, items, recipes, orders, indentBatches, onSaveItemUnitPrice, onBack }) {
+function PurchaseItemPricePage({ item, needed, stock, buffer, toBuy, unit, purchases, itemPrices, items, recipes, orders, indentBatches, grnReports, onSaveItemUnitPrice, onBack }) {
   const [priceInput, setPriceInput] = useState('');
   const [saved, setSaved] = useState(false);
   const [showCalc, setShowCalc] = useState(false);
-  const articles = useMemo(() => itemSellingArticles(item, { items, recipes, orders, indentBatches }), [item, items, recipes, orders, indentBatches]);
+  const articles = useMemo(() => itemSellingArticles(item, { items, recipes, orders, indentBatches, grnReports }), [item, items, recipes, orders, indentBatches, grnReports]);
   const history = (itemPrices || []).filter((r) => r.itemId === item?.id).slice().sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
   const latest = buildLatestUnitPriceByItem([...purchases, ...itemPricesAsPurchases(itemPrices)]);
   const cur = pickPriceInfo(latest, item?.id, item?.name);
@@ -4147,9 +4166,9 @@ function PurchaseItemPricePage({ item, needed, stock, buffer, toBuy, unit, purch
       </Card>
 
       <Card style={{ marginBottom: 12 }}>
-        {sectionHead('Selling price', <span style={{ fontSize: 11, color: MUTED }}>latest PO se</span>)}
+        {sectionHead('Selling price', <span style={{ fontSize: 11, color: MUTED }}>latest PO / GRN se</span>)}
         {articles.length === 0 && <div style={{ fontSize: 12, color: MUTED }}>Is item ka koi Blinkit / Flipkart article code nahi mila.</div>}
-        {articles.length > 0 && priced.length === 0 && <div style={{ fontSize: 12, color: MUTED, marginBottom: 8 }}>Kisi uploaded PO mein in articles ka price nahi mila.</div>}
+        {articles.length > 0 && priced.length === 0 && <div style={{ fontSize: 12, color: MUTED, marginBottom: 8 }}>Kisi uploaded PO ya GRN mein in articles ka price nahi mila.</div>}
         {articles.map((a) => {
           const ps = PO_PLATFORM_STYLE[a.platform] || { bg: BG, fg: INK };
           const perKg = a.po && a.packKg ? a.po.price / a.packKg : 0;
@@ -4168,7 +4187,7 @@ function PurchaseItemPricePage({ item, needed, stock, buffer, toBuy, unit, purch
                   <>
                     <div style={{ fontSize: 17, fontWeight: 800, color: LEAF_DARK }}>{money(a.po.price)}</div>
                     {perKg > 0 && <div style={{ fontSize: 11, color: MUTED }}>≈ {money(perKg)}/kg</div>}
-                    <div style={{ fontSize: 10, color: MUTED }}>{[a.po.poNumber && `PO ${a.po.poNumber}`, fmtDate(a.po.date)].filter(Boolean).join(' · ')}</div>
+                    <div style={{ fontSize: 10, color: MUTED }}>{[a.po.src === 'GRN' ? 'GRN' : (a.po.poNumber ? `PO ${a.po.poNumber}` : 'PO'), fmtDate(a.po.date)].filter(Boolean).join(' · ')}</div>
                   </>
                 ) : <div style={{ fontSize: 12, color: MUTED }}>—</div>}
               </div>
@@ -4217,7 +4236,7 @@ function PurchaseItemPricePage({ item, needed, stock, buffer, toBuy, unit, purch
   );
 }
 
-function PurchasesTab({ purchases, itemPrices, onSaveItemUnitPrice, orders, items, allItems, recipes, vendors, vendorLedger, stockCounts, onSavePlacedOrder, indentBatches, onDeleteOldPurchases, onResetPurchaseNeeds, onRestoreExcluded, orderPlacedMap, onSetOrderPlaced, onClearOrderPlaced }) {
+function PurchasesTab({ grnReports = [], purchases, itemPrices, onSaveItemUnitPrice, orders, items, allItems, recipes, vendors, vendorLedger, stockCounts, onSavePlacedOrder, indentBatches, onDeleteOldPurchases, onResetPurchaseNeeds, onRestoreExcluded, orderPlacedMap, onSetOrderPlaced, onClearOrderPlaced }) {
   const [categoryFilter, setCategoryFilter] = usePersistedState('fnv_purchase_category', 'ALL');
   const [vendorFilterId, setVendorFilterId] = usePersistedState('fnv_purchase_vendor', '');
   const [qtySort, setQtySort] = usePersistedState('fnv_purchase_qtysort', 'none'); // 'none' | 'asc' | 'desc'
@@ -4437,6 +4456,7 @@ function PurchasesTab({ purchases, itemPrices, onSaveItemUnitPrice, orders, item
         recipes={recipes}
         orders={orders}
         indentBatches={indentBatches}
+        grnReports={grnReports}
         onSaveItemUnitPrice={onSaveItemUnitPrice}
         onBack={() => setSelectedItemId(null)}
       />
