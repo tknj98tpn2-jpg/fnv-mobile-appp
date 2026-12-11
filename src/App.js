@@ -2950,7 +2950,16 @@ function CutProcessTab({ items, recipes, orders, onAddRecipe, onDeleteRecipe, on
   const [name, setName] = useState('');
   const [outputItemId, setOutputItemId] = useState('');
   const [ingredients, setIngredients] = useState([{ key: 'r0', itemId: '', qtyPerUnit: '', unit: 'g' }]);
+  const [editingId, setEditingId] = useState(null);
   const itemName = (id) => items.find((it) => it.id === id)?.name || 'Unknown item';
+  const resetForm = () => { setEditingId(null); setName(''); setOutputItemId(''); setIngredients([{ key: 'r0', itemId: '', qtyPerUnit: '', unit: 'g' }]); };
+  const startEdit = (r) => {
+    setEditingId(r.id);
+    setName(r.name || '');
+    setOutputItemId(r.outputItemId || '');
+    setIngredients((r.ingredients || []).length ? r.ingredients.map((ing, i) => ({ key: `e${i}-${Date.now()}`, itemId: ing.itemId, qtyPerUnit: String(ing.qtyPerUnit ?? ''), unit: ing.unit || 'g' })) : [{ key: 'r0', itemId: '', qtyPerUnit: '', unit: 'g' }]);
+    try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { /* ignore */ }
+  };
 
   const addRow = () => setIngredients((p) => [...p, { key: `r${p.length}-${Date.now()}`, itemId: '', qtyPerUnit: '', unit: 'g' }]);
   const updateRow = (key, field, val) => setIngredients((p) => p.map((r) => (r.key === key ? { ...r, [field]: val } : r)));
@@ -2959,8 +2968,9 @@ function CutProcessTab({ items, recipes, orders, onAddRecipe, onDeleteRecipe, on
   const saveRecipe = () => {
     const valid = ingredients.filter((r) => r.itemId && Number(r.qtyPerUnit) > 0);
     if (!name.trim() || !outputItemId || valid.length === 0) return;
-    onAddRecipe({ id: `RCP-${Date.now().toString(36).toUpperCase().slice(-5)}`, name: name.trim(), outputItemId, ingredients: valid.map((r, i) => ({ id: `ing-${i}-${r.key}`, itemId: r.itemId, qtyPerUnit: Number(r.qtyPerUnit), unit: r.unit })) });
-    setName(''); setOutputItemId(''); setIngredients([{ key: 'r0', itemId: '', qtyPerUnit: '', unit: 'g' }]);
+    const orig = editingId ? recipes.find((x) => x.id === editingId) : null;
+    onAddRecipe({ ...(orig || {}), id: editingId || `RCP-${Date.now().toString(36).toUpperCase().slice(-5)}`, name: name.trim(), outputItemId, ingredients: valid.map((r, i) => ({ id: `ing-${i}-${r.key}`, itemId: r.itemId, qtyPerUnit: Number(r.qtyPerUnit), unit: r.unit })) });
+    resetForm();
   };
 
   const requirements = useMemo(() => recipes.map((recipe) => {
@@ -2982,9 +2992,9 @@ function CutProcessTab({ items, recipes, orders, onAddRecipe, onDeleteRecipe, on
 
   return (
     <div style={{ padding: 16 }}>
-      <Card style={{ marginBottom: 14 }}>
-        <div style={sectionTitle}>Create recipe</div>
-        <div style={hint}>How much of each item goes into one unit of a processed product.</div>
+      <Card style={{ marginBottom: 14, ...(editingId ? { border: `1.5px solid ${LEAF}` } : {}) }}>
+        <div style={sectionTitle}>{editingId ? 'Edit recipe' : 'Create recipe'}</div>
+        <div style={hint}>{editingId ? 'Badlav karke "Update recipe" dabayein.' : 'How much of each item goes into one unit of a processed product.'}</div>
         <Field placeholder="Recipe name (e.g. Pulao Veggie Mix)" value={name} onChange={(e) => setName(e.target.value)} />
         <div style={smallLabel}>Output item (finished product)</div>
         <div style={{ display: 'flex', flexWrap: 'wrap', marginBottom: 8 }}>{items.map((it) => <Chip key={it.id} label={it.name} active={outputItemId === it.id} onClick={() => setOutputItemId(it.id)} />)}</div>
@@ -3002,16 +3012,20 @@ function CutProcessTab({ items, recipes, orders, onAddRecipe, onDeleteRecipe, on
           </div>
         ))}
         <button onClick={addRow} style={{ width: '100%', border: `1px dashed ${LINE}`, background: 'none', borderRadius: 8, padding: '8px 0', color: MUTED, fontSize: 12, marginBottom: 10, cursor: 'pointer' }}>+ Add ingredient</button>
-        <PrimaryBtn onClick={saveRecipe}>Save recipe</PrimaryBtn>
+        <PrimaryBtn onClick={saveRecipe}>{editingId ? 'Update recipe' : 'Save recipe'}</PrimaryBtn>
+        {editingId && <button onClick={resetForm} style={{ width: '100%', marginTop: 8, background: '#fff', color: INK, border: `1px solid ${LINE}`, borderRadius: 10, padding: '10px 0', fontWeight: 700, fontSize: 13, cursor: 'pointer' }}>Cancel edit</button>}
       </Card>
 
       <Card style={{ marginBottom: 14 }}>
         <div style={sectionTitle}>Recipes ({recipes.length})</div>
         {recipes.map((r) => (
-          <div key={r.id} style={{ borderTop: `1px solid ${LINE}`, padding: '10px 0' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+          <div key={r.id} style={{ borderTop: `1px solid ${LINE}`, padding: '10px 0', background: editingId === r.id ? '#EAF3DE' : 'transparent' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
               <div style={{ fontWeight: 700, fontSize: 13 }}>{r.name} → {itemName(r.outputItemId)}</div>
-              <button onClick={() => onDeleteRecipe(r.id)} style={{ background: 'none', border: 'none', color: TOMATO, fontWeight: 700, fontSize: 12, cursor: 'pointer' }}>Delete</button>
+              <div style={{ display: 'flex', gap: 14, flexShrink: 0 }}>
+                <button onClick={() => startEdit(r)} style={{ background: 'none', border: 'none', color: LEAF, fontWeight: 700, fontSize: 12, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 3 }}><Pencil size={12} /> Edit</button>
+                <button onClick={() => { if (editingId === r.id) resetForm(); onDeleteRecipe(r.id); }} style={{ background: 'none', border: 'none', color: TOMATO, fontWeight: 700, fontSize: 12, cursor: 'pointer' }}>Delete</button>
+              </div>
             </div>
             <div style={{ fontSize: 12, color: MUTED, marginTop: 4 }}>{r.ingredients.map((ing) => `${ing.qtyPerUnit}${ing.unit} ${itemName(ing.itemId)}`).join(', ')}</div>
           </div>
