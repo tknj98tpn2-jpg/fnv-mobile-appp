@@ -1113,7 +1113,7 @@ export default function FnvMobilePreview() {
               onResetOldOrders={resetOldOrders}
             />
           )}
-          {tab === 'purchase' && <PurchasesTab grnReports={cityGrnReports} purchases={cityPurchases} orders={cityOrders} items={cityItems} allItems={items} recipes={recipes} vendors={cityVendors} vendorLedger={cityVendorLedger} stockCounts={cityStockCounts} itemPrices={cityItemPrices} onSaveItemUnitPrice={saveItemUnitPrice} onSavePlacedOrder={savePlacedOrder} indentBatches={cityIndentBatches} onDeleteOldPurchases={removePurchasesByIds} onResetPurchaseNeeds={excludeOldOrdersFromPurchase} onRestoreExcluded={restoreExcludedOrders} orderPlacedMap={Object.fromEntries(Object.entries(purchaseOrderPlaced).filter(([, v]) => v && v.day === todayLocalDate() && (v.cycle || '') === purchaseCycleSig))} onSetOrderPlaced={setPurchaseOrderPlacedFor} onClearOrderPlaced={clearPurchaseOrderPlaced} />}
+          {tab === 'purchase' && <PurchasesTab grnReports={cityGrnReports} pricingPurchases={pricingPurchases} pricingConfig={pricingConfig} city={effectiveCity} canPrice={hasPermission(currentRole?.permissions, 'pricing')} onUpdatePricing={updatePricingConfig} purchases={cityPurchases} orders={cityOrders} items={cityItems} allItems={items} recipes={recipes} vendors={cityVendors} vendorLedger={cityVendorLedger} stockCounts={cityStockCounts} itemPrices={cityItemPrices} onSaveItemUnitPrice={saveItemUnitPrice} onSavePlacedOrder={savePlacedOrder} indentBatches={cityIndentBatches} onDeleteOldPurchases={removePurchasesByIds} onResetPurchaseNeeds={excludeOldOrdersFromPurchase} onRestoreExcluded={restoreExcludedOrders} orderPlacedMap={Object.fromEntries(Object.entries(purchaseOrderPlaced).filter(([, v]) => v && v.day === todayLocalDate() && (v.cycle || '') === purchaseCycleSig))} onSetOrderPlaced={setPurchaseOrderPlacedFor} onClearOrderPlaced={clearPurchaseOrderPlaced} />}
           {tab === 'grading' && (
             <GradingTabMobile
               items={cityItems}
@@ -4126,7 +4126,144 @@ function itemSellingArticles(item, { items, recipes, orders, indentBatches, grnR
   }).sort((x, y) => (y.po ? 1 : 0) - (x.po ? 1 : 0) || (x.via ? 1 : 0) - (y.via ? 1 : 0) || String(x.platform).localeCompare(String(y.platform)) || String(x.name).localeCompare(String(y.name)));
 }
 
-function PurchaseItemPricePage({ item, needed, stock, buffer, toBuy, unit, purchases, itemPrices, items, recipes, orders, indentBatches, grnReports, onSaveItemUnitPrice, onBack }) {
+// The Pricing-sheet article that a selling article (from itemSellingArticles) is.
+function matchPricingArticle(sa, pricingArticles) {
+  if (!sa) return null;
+  const cands = (pricingArticles || []).filter((p) => p.platform === sa.platform && p.product === sa.itemName);
+  if (!cands.length) return null;
+  const codes = (sa.codes || []).map((c) => String(c).toLowerCase());
+  const byCode = cands.find((p) => p.code && codes.includes(String(p.code).toLowerCase()));
+  if (byCode) return byCode;
+  const names = (sa.names || []).map((n) => String(n).toLowerCase());
+  const byName = cands.find((p) => names.includes(String(p.articleName || '').toLowerCase()));
+  if (byName) return byName;
+  if (sa.packKg) {
+    const byPack = cands.find((p) => Math.abs(packInKg(p.packSize, p.packUnit) - sa.packKg) < 0.0001);
+    if (byPack) return byPack;
+  }
+  return cands.length === 1 ? cands[0] : null;
+}
+
+// Edit one article's selling price with the same fields as the Pricing sheet.
+// Saving writes the article's pricingConfig doc, so the Pricing sheet shows it too.
+function ArticleSellingPricePage({ sellingArticle, article, config, onSave, onBack }) {
+  const numStr = (v) => (v == null ? '' : String(v));
+  const initBase = Number.isFinite(Number(article?.basePrice)) && article?.basePrice != null ? String(article.basePrice) : '';
+  const [base, setBase] = useState(initBase);
+  const [grading, setGrading] = useState(numStr(config?.gradingPercent ?? 0));
+  const [margin, setMargin] = useState(numStr(config?.vendorMarginPercent ?? 0));
+  const [packaging, setPackaging] = useState(numStr(config?.packaging ?? 0));
+  const [labour, setLabour] = useState(numStr(config?.labour ?? 0));
+  const [transport, setTransport] = useState(numStr(config?.transportation ?? 0));
+  const [useAuto, setUseAuto] = useState(false);
+  const [saved, setSaved] = useState(false);
+
+  const money = (n) => `₹${(Math.round(Number(n) * 100) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const sa = sellingArticle || {};
+  const ps = PO_PLATFORM_STYLE[sa.platform] || { bg: BG, fg: INK };
+  const autoBase = Number.isFinite(Number(article?.autoBasePrice)) && article?.autoBasePrice != null ? Number(article.autoBasePrice) : null;
+  const baseNum = useAuto ? autoBase : (base.trim() === '' ? null : Number(base));
+  const n = (v) => Number(v) || 0;
+  const cfg = { gradingPercent: n(grading), vendorMarginPercent: n(margin), packaging: n(packaging), labour: n(labour), transportation: n(transport) };
+  const graded = baseNum != null ? baseNum * (1 + cfg.gradingPercent / 100) : null;
+  const withMargin = graded != null ? graded * (1 + cfg.vendorMarginPercent / 100) : null;
+  const finalPrice = computeFinalPrice(baseNum, cfg);
+  const poPrice = sa.po ? Number(sa.po.price) : null;
+  const diff = finalPrice != null && poPrice != null ? Math.round((poPrice - finalPrice) * 100) / 100 : null;
+
+  const save = () => {
+    if (!article) return;
+    const patch = { ...cfg };
+    if (useAuto) patch.basePriceOverride = null;
+    else if (baseNum != null && baseNum > 0) {
+      // Matching the auto price keeps it auto (it keeps following purchase prices).
+      const same = autoBase != null && Math.abs(baseNum - autoBase) < 0.005;
+      patch.basePriceOverride = same ? null : Math.round(baseNum * 100) / 100;
+    }
+    onSave(article.key, patch, article.legacyKey);
+    setSaved(true);
+    setTimeout(() => setSaved(false), 3000);
+  };
+
+  const fieldRow = (label, sub, value, setValue, suffix, extra) => (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 0', borderTop: `1px solid ${LINE}` }}>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: 13, fontWeight: 700, color: INK }}>{label}</div>
+        {sub && <div style={{ fontSize: 11, color: MUTED, marginTop: 1 }}>{sub}</div>}
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+        {suffix === '₹' && <span style={{ fontSize: 13, color: MUTED, fontWeight: 700 }}>₹</span>}
+        <input type="number" inputMode="decimal" value={value} disabled={extra?.disabled}
+          onChange={(e) => setValue(e.target.value)} onFocus={(e) => e.target.select()}
+          style={{ width: 92, boxSizing: 'border-box', border: `1.5px solid ${LINE}`, borderRadius: 9, padding: '9px 10px', fontSize: 15, fontWeight: 700, textAlign: 'right', color: INK, background: extra?.disabled ? BG : '#fff', fontFamily: 'inherit' }} />
+        {suffix === '%' && <span style={{ fontSize: 13, color: MUTED, fontWeight: 700, width: 12 }}>%</span>}
+        {suffix === '₹' && <span style={{ width: 12 }} />}
+      </div>
+    </div>
+  );
+  const srcText = article?.autoBasePriceSource === 'recipe' ? 'recipe (ingredient cost)' : (article?.autoBasePriceSource === 'unitprice' ? 'unit price' : (article?.autoBasePriceSource === 'purchase' ? 'latest purchase' : ''));
+
+  return (
+    <div style={{ padding: 16 }}>
+      <button onClick={onBack} style={{ display: 'flex', alignItems: 'center', gap: 6, background: 'none', border: 'none', color: LEAF, fontWeight: 700, fontSize: 13, cursor: 'pointer', marginBottom: 12, padding: 0 }}>
+        <ArrowLeft size={15} /> Back
+      </button>
+
+      <Card style={{ marginBottom: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <span style={{ background: ps.bg, color: ps.fg, fontSize: 10, fontWeight: 800, padding: '2px 8px', borderRadius: 999 }}>{sa.platform}</span>
+          {sa.via && <span style={{ fontSize: 10, fontWeight: 700, color: LEAF }}>Cut</span>}
+        </div>
+        <div style={{ fontWeight: 800, fontSize: 17, color: INK, marginTop: 6, lineHeight: 1.25 }}>{article?.articleName || sa.name}</div>
+        <div style={{ fontSize: 11, color: MUTED, marginTop: 3 }}>{[article?.code || sa.codes?.[0], article ? (article.rawUnit || packLabel(article.packSize, article.packUnit)) : sa.pack].filter(Boolean).join(' · ')}</div>
+        {poPrice != null && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: BG, borderRadius: 10, padding: '9px 12px', marginTop: 10 }}>
+            <span style={{ fontSize: 12, color: MUTED }}>{sa.po.src === 'GRN' ? 'Latest GRN price' : `Latest PO price${sa.po.poNumber ? ` · ${sa.po.poNumber}` : ''}`}</span>
+            <span style={{ fontWeight: 800, fontSize: 16, color: LEAF_DARK }}>{money(poPrice)}</span>
+          </div>
+        )}
+      </Card>
+
+      {!article ? (
+        <Card><div style={{ fontSize: 13, color: MUTED, lineHeight: 1.5 }}>Ye article abhi Pricing sheet mein nahi hai. Iska indent (pack size ke saath) aane ke baad yahan price set kar payenge.</div></Card>
+      ) : (
+        <Card>
+          <div style={{ fontWeight: 800, fontSize: 14, color: INK, marginBottom: 4 }}>Selling price</div>
+          {fieldRow('Base price', useAuto ? `Auto · ${srcText || 'no price yet'}` : (article.hasBasePriceOverride ? 'Manually set' : (srcText ? `Auto · ${srcText}` : 'Per pack')), useAuto ? (autoBase != null ? String(autoBase) : '') : base, setBase, '₹', { disabled: useAuto })}
+          {(article.hasBasePriceOverride || (autoBase != null && base !== '' && Math.abs(Number(base) - autoBase) >= 0.005)) && autoBase != null && (
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: MUTED, margin: '-4px 0 6px' }}>
+              <input type="checkbox" checked={useAuto} onChange={(e) => setUseAuto(e.target.checked)} /> Auto price use karo ({money(autoBase)})
+            </label>
+          )}
+          {fieldRow('Grading', graded != null ? `= ${money(graded)}` : 'Base price par %', grading, setGrading, '%')}
+          {fieldRow('Vendor margin', withMargin != null ? `= ${money(withMargin)}` : 'Grading ke baad %', margin, setMargin, '%')}
+          {fieldRow('Packaging', 'Per pack', packaging, setPackaging, '₹')}
+          {fieldRow('Labour', 'Per pack', labour, setLabour, '₹')}
+          {fieldRow('Transportation', 'Per pack', transport, setTransport, '₹')}
+
+          <div style={{ background: '#EAF3DE', border: `1px solid #9DBF86`, borderRadius: 12, padding: '12px 14px', marginTop: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ fontSize: 13, fontWeight: 800, color: LEAF_DARK }}>FINAL PRICE</span>
+              <span style={{ fontSize: 22, fontWeight: 900, color: LEAF_DARK }}>{finalPrice == null ? '—' : money(finalPrice)}</span>
+            </div>
+            {diff != null && (
+              <div style={{ fontSize: 11, marginTop: 4, color: diff >= 0 ? LEAF_DARK : TOMATO, fontWeight: 700, textAlign: 'right' }}>
+                {diff >= 0 ? `PO price se ${money(diff)} kam` : `PO price se ${money(-diff)} zyada`}
+              </div>
+            )}
+          </div>
+          {saved && <div style={{ background: '#EAF3DE', color: LEAF_DARK, borderRadius: 8, padding: '8px 12px', fontSize: 12, fontWeight: 700, marginTop: 10 }}>✓ Pricing sheet mein save ho gaya</div>}
+          <button onClick={save} style={{ width: '100%', marginTop: 12, background: LEAF, color: '#fff', border: 'none', borderRadius: 10, padding: '13px', fontSize: 15, fontWeight: 800, cursor: 'pointer' }}>Save</button>
+          <div style={{ fontSize: 11, color: MUTED, marginTop: 8, lineHeight: 1.5 }}>Final = Base + Grading % → + Vendor margin % → + Packaging + Labour + Transportation</div>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+function PurchaseItemPricePage({ item, needed, stock, buffer, toBuy, unit, purchases, itemPrices, items, recipes, orders, indentBatches, grnReports, onSaveItemUnitPrice, onBack, pricingArticles = [], pricingConfig = [], canPrice = false, onUpdatePricing }) {
+  const [openArticleKey, setOpenArticleKey] = useState(null);
+  const configByKey = useMemo(() => { const m = {}; (pricingConfig || []).forEach((c) => { m[c.id] = c; }); return m; }, [pricingConfig]);
   const [priceInput, setPriceInput] = useState('');
   const [saved, setSaved] = useState(false);
   const [showCalc, setShowCalc] = useState(false);
@@ -4158,6 +4295,24 @@ function PurchaseItemPricePage({ item, needed, stock, buffer, toBuy, unit, purch
     </div>
   );
   const priced = articles.filter((a) => a.po);
+  const pricingFor = (a) => matchPricingArticle(a, pricingArticles);
+  const configFor = (pa) => (pa ? (configByKey[pa.key] || configByKey[pa.legacyKey]) : null);
+  const ourPrice = (pa) => (pa ? computeFinalPrice(pa.basePrice, configFor(pa)) : null);
+
+  const openSa = openArticleKey ? articles.find((a) => a.key === openArticleKey) : null;
+  if (openSa) {
+    const pa = pricingFor(openSa);
+    return (
+      <ArticleSellingPricePage
+        key={openSa.key}
+        sellingArticle={openSa}
+        article={pa}
+        config={configFor(pa)}
+        onSave={onUpdatePricing}
+        onBack={() => setOpenArticleKey(null)}
+      />
+    );
+  }
 
   return (
     <div style={{ padding: 16 }}>
@@ -4185,8 +4340,9 @@ function PurchaseItemPricePage({ item, needed, stock, buffer, toBuy, unit, purch
         {articles.map((a) => {
           const ps = PO_PLATFORM_STYLE[a.platform] || { bg: BG, fg: INK };
           const perKg = a.po && a.packKg ? a.po.price / a.packKg : 0;
+          const ours = canPrice ? ourPrice(pricingFor(a)) : null;
           return (
-            <div key={a.key} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, padding: '10px 0', borderTop: `1px solid ${LINE}` }}>
+            <div key={a.key} onClick={canPrice ? () => setOpenArticleKey(a.key) : undefined} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, padding: '10px 0', borderTop: `1px solid ${LINE}`, cursor: canPrice ? 'pointer' : 'default' }}>
               <div style={{ minWidth: 0 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   <span style={{ background: ps.bg, color: ps.fg, fontSize: 10, fontWeight: 800, padding: '2px 7px', borderRadius: 999 }}>{a.platform}</span>
@@ -4203,10 +4359,13 @@ function PurchaseItemPricePage({ item, needed, stock, buffer, toBuy, unit, purch
                     <div style={{ fontSize: 10, color: MUTED }}>{[a.po.src === 'GRN' ? 'GRN' : (a.po.poNumber ? `PO ${a.po.poNumber}` : 'PO'), fmtDate(a.po.date)].filter(Boolean).join(' · ')}</div>
                   </>
                 ) : <div style={{ fontSize: 12, color: MUTED }}>—</div>}
+                {canPrice && <div style={{ fontSize: 11, color: TOMATO, fontWeight: 700, marginTop: 2 }}>Our {ours == null ? '—' : money(ours)}</div>}
               </div>
+              {canPrice && <ChevronRight size={16} color={MUTED} style={{ flexShrink: 0, marginLeft: -4 }} />}
             </div>
           );
         })}
+        {canPrice && articles.length > 0 && <div style={{ fontSize: 11, color: MUTED, marginTop: 6 }}>Article par tap karke apna selling price set karein (Pricing sheet).</div>}
       </Card>
 
       <Card>
@@ -4249,7 +4408,7 @@ function PurchaseItemPricePage({ item, needed, stock, buffer, toBuy, unit, purch
   );
 }
 
-function PurchasesTab({ grnReports = [], purchases, itemPrices, onSaveItemUnitPrice, orders, items, allItems, recipes, vendors, vendorLedger, stockCounts, onSavePlacedOrder, indentBatches, onDeleteOldPurchases, onResetPurchaseNeeds, onRestoreExcluded, orderPlacedMap, onSetOrderPlaced, onClearOrderPlaced }) {
+function PurchasesTab({ grnReports = [], pricingPurchases, pricingConfig = [], city, canPrice = false, onUpdatePricing, purchases, itemPrices, onSaveItemUnitPrice, orders, items, allItems, recipes, vendors, vendorLedger, stockCounts, onSavePlacedOrder, indentBatches, onDeleteOldPurchases, onResetPurchaseNeeds, onRestoreExcluded, orderPlacedMap, onSetOrderPlaced, onClearOrderPlaced }) {
   const [categoryFilter, setCategoryFilter] = usePersistedState('fnv_purchase_category', 'ALL');
   const [vendorFilterId, setVendorFilterId] = usePersistedState('fnv_purchase_vendor', '');
   const [qtySort, setQtySort] = usePersistedState('fnv_purchase_qtysort', 'none'); // 'none' | 'asc' | 'desc'
@@ -4450,6 +4609,7 @@ function PurchasesTab({ grnReports = [], purchases, itemPrices, onSaveItemUnitPr
 
   if (selectedItemId) {
     const it = items.find((x) => x.id === selectedItemId);
+    const pricingArticlesAll = canPrice ? buildPricingArticles(orders, items, pricingPurchases || purchases, city, Object.fromEntries((pricingConfig || []).map((c) => [c.id, c])), recipes, allItems && allItems.length ? allItems : items) : [];
     const needed = neededByProduct[it?.name]?.needed || 0;
     const unit = neededByProduct[it?.name]?.unit || it?.uom;
     const stock = stockByItem[it?.name] || 0;
@@ -4472,6 +4632,10 @@ function PurchasesTab({ grnReports = [], purchases, itemPrices, onSaveItemUnitPr
         grnReports={grnReports}
         onSaveItemUnitPrice={onSaveItemUnitPrice}
         onBack={() => setSelectedItemId(null)}
+        pricingArticles={pricingArticlesAll}
+        pricingConfig={pricingConfig}
+        canPrice={canPrice && !!onUpdatePricing}
+        onUpdatePricing={onUpdatePricing}
       />
     );
   }
