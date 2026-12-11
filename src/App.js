@@ -4024,6 +4024,8 @@ const poReportTime = (report) => {
   const t = m ? parseInt(m[1].toLowerCase(), 36) : 0;
   return t > 1500000000000 && t < 4100000000000 ? t : 0; // ms timestamp, else unknown
 };
+// "BH - Drumstick, 250 gm" and "Drumstick 250g" → "drumstick250g" for name matching.
+const poNameKey = (s) => String(s || '').toLowerCase().replace(/^\s*bh\s*-?\s*/, '').replace(/\b(gms?|grams?)\b/g, 'g').replace(/[^a-z0-9]/g, '');
 const packLabel = (size, unit) => (size ? `${size} ${unit || ''}`.trim() : '');
 const packInKg = (size, unit) => {
   const n = Number(size) || 0;
@@ -4056,10 +4058,12 @@ function itemSellingArticles(item, { items, recipes, orders, indentBatches, grnR
       (rep.rows || []).forEach((row) => {
         const code = String(row.code || '').trim().toLowerCase();
         if (!code || !(Number(row.price) > 0)) return;
+        const hit = { price: Number(row.price), name: row.name || '', poNumber: rep.poNumber || '', at, date: at ? new Date(at).toISOString().slice(0, 10) : (batchDate[b.id] || '') };
         const key = `${b.platform}|${code}`;
-        if (!poIndex[key] || at >= poIndex[key].at) {
-          poIndex[key] = { price: Number(row.price), name: row.name || '', poNumber: rep.poNumber || '', at, date: at ? new Date(at).toISOString().slice(0, 10) : (batchDate[b.id] || '') };
-        }
+        if (!poIndex[key] || at >= poIndex[key].at) poIndex[key] = hit;
+        // Also by name, for when the indent's article code isn't the PO's product number.
+        const nk = `${b.platform}|name:${poNameKey(row.name)}`;
+        if (poNameKey(row.name) && (!poIndex[nk] || at >= poIndex[nk].at)) poIndex[nk] = hit;
       });
     });
   });
@@ -4083,7 +4087,8 @@ function itemSellingArticles(item, { items, recipes, orders, indentBatches, grnR
     // Only channels we still supply (Zepto mappings left on old items are ignored).
     if (!PLATFORMS.includes(platform) || !clean.length) return;
     const key = `${src.it.id}|${platform}|${clean[0].toLowerCase()}`;
-    const cur = byKey[key] || { key, platform, itemName: src.it.name, via: src.via, codes: [], name: '', pack: '', packKg: 0 };
+    const cur = byKey[key] || { key, platform, itemName: src.it.name, via: src.via, codes: [], names: [], name: '', pack: '', packKg: 0 };
+    if (extra.name && !cur.names.includes(extra.name)) cur.names.push(extra.name);
     clean.forEach((c) => { if (!cur.codes.some((x) => x.toLowerCase() === c.toLowerCase())) cur.codes.push(c); });
     if (extra.name && !cur.name) cur.name = extra.name;
     if (extra.pack && !cur.pack) { cur.pack = extra.pack; cur.packKg = extra.packKg; }
@@ -4103,6 +4108,14 @@ function itemSellingArticles(item, { items, recipes, orders, indentBatches, grnR
       const hit = poIndex[`${a.platform}|${c.toLowerCase()}`];
       if (hit && (!po || hit.at > po.at)) po = hit;
     });
+    if (!po) {
+      // No code match: same article name (from the indent) in a PO.
+      a.names.forEach((n) => {
+        const k = poNameKey(n);
+        const hit = k && poIndex[`${a.platform}|name:${k}`];
+        if (hit && (!po || hit.at > po.at)) po = hit;
+      });
+    }
     if (!po) {
       a.codes.forEach((c) => {
         const hit = grnIndex[`${a.platform}|${c.toLowerCase()}`];
