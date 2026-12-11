@@ -4038,13 +4038,36 @@ const packInKg = (size, unit) => {
 
 function itemSellingArticles(item, { items, recipes, orders, indentBatches, grnReports }) {
   if (!item) return [];
-  // The item itself, plus anything cut / processed from it.
+  // The item itself, plus anything cut / processed from it — matched by name as well as id
+  // (the same item can exist once per city), and through cut-of-a-cut recipes too.
+  const nk = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+  const byId = {};
+  (items || []).forEach((x) => { byId[x.id] = x; });
   const sources = [{ it: item, via: '' }];
-  (recipes || []).forEach((r) => {
-    if (!(r.ingredients || []).some((ing) => ing.itemId === item.id)) return;
-    const out = (items || []).find((x) => x.id === r.outputItemId);
-    if (out && !sources.some((s) => s.it.id === out.id)) sources.push({ it: out, via: out.name });
+  const seen = new Set([nk(item.name)]);
+  const queue = [nk(item.name)];
+  while (queue.length && sources.length < 60) {
+    const cur = queue.shift();
+    (recipes || []).forEach((r) => {
+      if (!(r.ingredients || []).some((ing) => ing.itemId === item.id || nk(byId[ing.itemId]?.name || ing.name || ing.itemName) === cur)) return;
+      const out = byId[r.outputItemId] || (items || []).find((x) => nk(x.name) === nk(r.name));
+      if (!out || seen.has(nk(out.name))) return;
+      seen.add(nk(out.name));
+      queue.push(nk(out.name));
+      sources.push({ it: out, via: out.name });
+    });
+  }
+  // Cut items with no recipe yet whose name carries this item's name (e.g. "Pineapple Chunks").
+  const hasRecipe = new Set((recipes || []).map((r) => nk(byId[r.outputItemId]?.name || r.name)));
+  const word = String(item.name || '').trim().toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const wordRe = word ? new RegExp(`(^|[^a-z])${word}([^a-z]|$)`) : null;
+  (items || []).forEach((x) => {
+    if (x.category !== 'CUT' || !wordRe || seen.has(nk(x.name)) || hasRecipe.has(nk(x.name))) return;
+    if (!wordRe.test(String(x.name || '').toLowerCase())) return;
+    seen.add(nk(x.name));
+    sources.push({ it: x, via: x.name });
   });
+  const sameName = (src) => (items || []).filter((x) => nk(x.name) === nk(src.it.name));
 
   // Latest PO price for every platform + code seen in any uploaded PO.
   const batchDate = {};
@@ -4095,10 +4118,12 @@ function itemSellingArticles(item, { items, recipes, orders, indentBatches, grnR
     byKey[key] = cur;
   };
   sources.forEach((src) => {
-    (src.it.aliases || []).forEach((a) => add(src, a.channel, [a.ean, a.code, a.altCode], { pack: packLabel(a.packSize, a.packUnit), packKg: packInKg(a.packSize, a.packUnit) }));
+    const twins = sameName(src);
+    const ids = new Set([src.it.id, ...twins.map((x) => x.id)]);
+    [src.it, ...twins.filter((x) => x.id !== src.it.id)].forEach((x) => (x.aliases || []).forEach((a) => add(src, a.channel, [a.ean, a.code, a.altCode], { pack: packLabel(a.packSize, a.packUnit), packKg: packInKg(a.packSize, a.packUnit) })));
     (orders || []).forEach((o) => {
       const id = o.itemId || resolveItemIdByChannelCode(items || [], o.platform, o.rawEan, o.rawCode);
-      if (id === src.it.id) add(src, o.platform, [o.rawEan, o.rawCode], { name: o.rawName || '' });
+      if (ids.has(id) || (o.product && nk(o.product) === nk(src.it.name))) add(src, o.platform, [o.rawEan, o.rawCode], { name: o.rawName || '' });
     });
   });
 
