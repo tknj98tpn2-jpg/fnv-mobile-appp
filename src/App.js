@@ -4067,7 +4067,8 @@ function itemSellingArticles(item, { items, recipes, orders, indentBatches }) {
   const byKey = {};
   const add = (src, platform, codes, extra) => {
     const clean = codes.map((c) => String(c || '').trim()).filter(Boolean);
-    if (!platform || !clean.length) return;
+    // Only channels we still supply (Zepto mappings left on old items are ignored).
+    if (!PLATFORMS.includes(platform) || !clean.length) return;
     const key = `${src.it.id}|${platform}|${clean[0].toLowerCase()}`;
     const cur = byKey[key] || { key, platform, itemName: src.it.name, via: src.via, codes: [], name: '', pack: '', packKg: 0 };
     clean.forEach((c) => { if (!cur.codes.some((x) => x.toLowerCase() === c.toLowerCase())) cur.codes.push(c); });
